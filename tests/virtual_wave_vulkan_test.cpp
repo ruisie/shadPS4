@@ -6502,6 +6502,77 @@ static unsigned TestGraphicsSynchronizedBatch(Device& device, Vulkan::VirtualWav
     return checks;
 }
 
+static unsigned TestOrderedGdsGraphicsParticipants(Device& device,
+                                                    Vulkan::VirtualWaveReference& vm) {
+    namespace R = Shader::Replay;
+    using Batch = R::DrawSynchronizedBatch;
+    constexpr Word participants = 3, base = 16, size = 32, offset = 8;
+    constexpr Word counter = (base + offset) / sizeof(Word);
+    constexpr Word swap = GdsWrite | GdsAtomic | GdsReturn |
+                          (Word(AtomicFunction::Swap) << GdsFunctionShift);
+    const Instruction code[] = {
+        {Op::GdsAccess32, 9, 1, 0,
+         offset | swap | (Mask{GdsOrderedCount | GdsOrderedRelease | GdsOrderedDone |
+                               GdsOrderedSwap} << 32)},
+        {Op::Halt},
+    };
+    std::vector<WorkgroupState> groups;
+    groups.reserve(participants);
+    for (Word group = 0; group < participants; ++group) {
+        groups.emplace_back(64, 0);
+        auto& wave = groups.back().Waves()[0];
+        wave.m0 = (base << 16) | size;
+        wave.m0_defined = true;
+        wave.exec = group == 0 ? LaneBit(31) | LaneBit(32) :
+                    group == 1 ? LaneBit(0) | LaneBit(63) : LaneBit(32);
+        const Word first_lane = group == 0 ? 31u : group == 1 ? 0u : 32u;
+        for (Word lane = 0; lane < Width; ++lane) {
+            wave.SetVector(1, lane, lane == first_lane ? 0x11111111u * (group + 1)
+                                                       : 0xdead0000u + lane);
+            wave.SetVector(9, lane, 0xdeadbeefu);
+        }
+    }
+    std::vector<Word> initial_gds(16);
+    initial_gds[counter] = 7;
+    const auto create = [&] {
+        return Batch::Create(groups, {0, 1}, initial_gds, Batch::MaxCheckpointBytes,
+                             R::ReadOnlyBufferSet{}, {}, Batch::SharedMemoryOrder::ReadOnly,
+                             {}, true);
+    };
+    auto reference = create();
+    auto replay = create();
+    assert(reference && replay);
+    const auto expected = reference->ExecuteReference(groups, code, 32, 1);
+    unsigned checks = 0;
+    const auto run = [&](const Gpu::Dispatch& dispatch, std::span<const Word> program_words,
+                         std::span<Word> packed) {
+        Buffer program(device, std::vector<Word>(program_words.begin(), program_words.end()));
+        Buffer state(device, std::vector<Word>(packed.begin(), packed.end()));
+        assert(vm.BindBuffers(program.Descriptor(), state.Descriptor()));
+        device.Execute(vm, dispatch);
+        std::copy_n(state.mapped, packed.size(), packed.begin());
+        ++checks;
+        return true;
+    };
+    const auto actual = replay->Execute(code, 32, 1, run);
+    assert(expected && actual);
+    assert(actual->groups == expected->groups && actual->gds == expected->gds);
+    assert(actual->gds[counter] == 0x33333333u);
+    constexpr std::array expected_old{7u, 0x11111111u, 0x22222222u};
+    constexpr std::array lane_sets{LaneBit(31) | LaneBit(32),
+                                   LaneBit(0) | LaneBit(63), LaneBit(32)};
+    for (Word group = 0; group < participants; ++group) {
+        const auto& packed = actual->groups[group];
+        for (Word lane = 0; lane < Width; ++lane) {
+            if (!(lane_sets[group] & LaneBit(lane)))
+                continue;
+            assert(packed[Gpu::HeaderWords + Gpu::Vgpr + 9 * Width + lane] ==
+                   expected_old[group]);
+        }
+    }
+    return checks;
+}
+
 static unsigned TestSynchronizedSharedVmem(Device& device, Vulkan::VirtualWaveReference& vm) {
     namespace R = Shader::Replay;
     using Batch = R::DrawSynchronizedBatch;
@@ -9885,6 +9956,7 @@ int main(int argc, char** argv) {
     checks += TestGlobalWaveSynchronization(device, vm);
     checks += TestGwsCheckpointReplay(device, vm);
     checks += TestGraphicsSynchronizedBatch(device, vm);
+    checks += TestOrderedGdsGraphicsParticipants(device, vm);
     checks += TestSynchronizedSharedVmem(device, vm);
     checks += TestSynchronizedIndependentVmem(device, vm);
     checks += TestSynchronizedLogicalWaveOwnership(device, vm);
