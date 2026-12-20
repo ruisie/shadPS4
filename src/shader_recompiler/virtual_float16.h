@@ -125,24 +125,46 @@ constexpr bool Admissible(Function function, Word a, Word b, Word mode, Word c =
     a = Flush(a & 0xffffu, mode & 4u);
     b = Flush(b & 0xffffu, mode & 4u);
     c = Flush(c & 0xffffu, mode & 4u);
+    if (function == Function::Fused)
+        return true;
     const auto nan = [](Word value) { return (value & ~Sign) > Infinity; };
-    if (nan(a) || nan(b) || (function == Function::Fused && nan(c)))
+    if (nan(a) || nan(b))
         return false;
     if (function == Function::Add || function == Function::Sub ||
         function == Function::SubReverse) {
         return !IsInfinity(a) || !IsInfinity(b) ||
                bool((a ^ b) & Sign) == (function != Function::Add);
     }
-    if (function == Function::Mul || function == Function::Fused) {
+    if (function == Function::Mul) {
         if (!IsInfinity(a) && !IsInfinity(b))
             return true;
-        return (a & ~Sign) && (b & ~Sign) &&
-               (function != Function::Fused || !IsInfinity(c) || !((a ^ b ^ c) & Sign));
+        return (a & ~Sign) && (b & ~Sign);
     }
     return true;
 }
 
 constexpr Word Fma(Word a, Word b, Word c, Word mode) {
+    a = Flush(a & 0xffffu, mode & 4u);
+    b = Flush(b & 0xffffu, mode & 4u);
+    c = Flush(c & 0xffffu, mode & 4u);
+    const auto nan = [](Word value) { return (value & ~Sign) > Infinity; };
+    const auto signaling = [&](Word value) { return nan(value) && !(value & (Hidden >> 1)); };
+    if (signaling(a)) return QuietNan(a);
+    if (signaling(b)) return QuietNan(b);
+    if (signaling(c)) return QuietNan(c);
+    if (nan(a)) return QuietNan(a);
+    if (nan(b)) return QuietNan(b);
+    if (nan(c)) return QuietNan(c);
+    const bool a_infinite = IsInfinity(a), b_infinite = IsInfinity(b);
+    if (a_infinite || b_infinite) {
+        const Word product_sign = (a ^ b) & Sign;
+        if ((a_infinite && !(b & ~Sign)) || (b_infinite && !(a & ~Sign)) ||
+            (IsInfinity(c) && ((c ^ product_sign) & Sign)))
+            return QuietNan(Infinity);
+        return product_sign | Infinity;
+    }
+    if (IsInfinity(c))
+        return c;
     const auto unpack = [](Word value) {
         const Word exponent = (value & Infinity) >> 10;
         return std::pair{(value & Fraction) | (exponent ? Hidden : 0u),
@@ -196,11 +218,11 @@ constexpr Word Evaluate(Function function, Word a, Word b, Word mode, Word c = 0
         b ^= function == Function::Sub ? Sign : 0u;
         return IsInfinity(a) ? a : IsInfinity(b) ? b : Add(a, b, mode);
     }
-    if (function == Function::Mul || function == Function::Fused) {
+    if (function == Function::Fused)
+        return Fma(a, b, c, mode);
+    if (function == Function::Mul) {
         if (IsInfinity(a) || IsInfinity(b))
             return ((a ^ b) & Sign) | Infinity;
-        if (function == Function::Fused)
-            return IsInfinity(c) ? c : Fma(a, b, c, mode);
         return Mul(a, b, mode);
     }
     switch (function) {

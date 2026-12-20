@@ -5097,14 +5097,13 @@ bool fp16_admissible(uint fn, uint a, uint b, uint c, uint mode) {
     a = fp16_flush(a & 0xffffu, (mode & 4u) != 0u);
     b = fp16_flush(b & 0xffffu, (mode & 4u) != 0u);
     c = fp16_flush(c & 0xffffu, (mode & 4u) != 0u);
-    if ((a & 0x7fffu) > 0x7c00u || (b & 0x7fffu) > 0x7c00u ||
-        (fn == 6u && (c & 0x7fffu) > 0x7c00u))
+    if (fn == 6u) return true;
+    if ((a & 0x7fffu) > 0x7c00u || (b & 0x7fffu) > 0x7c00u)
         return false;
     if (fn == 0u || fn == 1u || fn == 5u)
         return !fp16_infinity(a) || !fp16_infinity(b) || (((a ^ b) & 0x8000u) != 0u) == (fn != 0u);
-    if ((fn == 2u || fn == 6u) && (fp16_infinity(a) || fp16_infinity(b)))
-        return (a & 0x7fffu) != 0u && (b & 0x7fffu) != 0u &&
-               (fn != 6u || !fp16_infinity(c) || ((a ^ b ^ c) & 0x8000u) == 0u);
+    if (fn == 2u && (fp16_infinity(a) || fp16_infinity(b)))
+        return (a & 0x7fffu) != 0u && (b & 0x7fffu) != 0u;
     return true;
 }
 
@@ -5115,6 +5114,27 @@ uint fp16_exact_significand(uint value, out int exponent) {
 }
 
 uint fp16_fma(uint a, uint b, uint c, uint mode) {
+    a = fp16_flush(a & 0xffffu, (mode & 4u) != 0u);
+    b = fp16_flush(b & 0xffffu, (mode & 4u) != 0u);
+    c = fp16_flush(c & 0xffffu, (mode & 4u) != 0u);
+    bool nan_a = (a & 0x7fffu) > 0x7c00u;
+    bool nan_b = (b & 0x7fffu) > 0x7c00u;
+    bool nan_c = (c & 0x7fffu) > 0x7c00u;
+    if (nan_a && (a & 0x0200u) == 0u) return a | 0x0200u;
+    if (nan_b && (b & 0x0200u) == 0u) return b | 0x0200u;
+    if (nan_c && (c & 0x0200u) == 0u) return c | 0x0200u;
+    if (nan_a) return a | 0x0200u;
+    if (nan_b) return b | 0x0200u;
+    if (nan_c) return c | 0x0200u;
+    bool inf_a = fp16_infinity(a), inf_b = fp16_infinity(b);
+    uint product_sign = (a ^ b) & 0x8000u;
+    if (inf_a || inf_b) {
+        if ((inf_a && (b & 0x7fffu) == 0u) || (inf_b && (a & 0x7fffu) == 0u) ||
+            (fp16_infinity(c) && ((c ^ product_sign) & 0x8000u) != 0u))
+            return 0x7e00u;
+        return product_sign | 0x7c00u;
+    }
+    if (fp16_infinity(c)) return c;
     int exp_a, exp_b, exp_c;
     uint sig_a = fp16_exact_significand(a, exp_a);
     uint sig_b = fp16_exact_significand(b, exp_b);
@@ -5156,9 +5176,9 @@ uint fp16_eval(uint fn, uint a, uint b, uint c, uint mode) {
         if (fn == 1u) b ^= 0x8000u;
         return fp16_infinity(a) ? a : fp16_infinity(b) ? b : fp16_add(a, b, mode);
     }
-    if (fn == 2u || fn == 6u) {
+    if (fn == 6u) return fp16_fma(a, b, c, mode);
+    if (fn == 2u) {
         if (fp16_infinity(a) || fp16_infinity(b)) return ((a ^ b) & 0x8000u) | 0x7c00u;
-        if (fn == 6u) return fp16_infinity(c) ? c : fp16_fma(a, b, c, mode);
         return fp16_mul(a, b, mode);
     }
     uint order_a = (a & 0x8000u) != 0u ? a ^ 0xffffu : a | 0x8000u;
