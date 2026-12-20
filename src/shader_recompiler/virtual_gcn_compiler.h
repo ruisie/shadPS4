@@ -279,6 +279,10 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
                 (inst.control.sopp.simm & 0xff00u))
                 return std::nullopt;
             break;
+        case Opcode::S_TTRACEDATA:
+            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm != 0)
+                return std::nullopt;
+            break;
         case Opcode::S_WAITCNT:
             if (!Gcn::IsGcnWaitcntEncodingValid(inst))
                 return std::nullopt;
@@ -1330,6 +1334,13 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             // All operations admitted here complete synchronously.
             op.op = Op::Nop;
             break;
+        case Opcode::S_TTRACEDATA:
+            // Thread-trace writes are ignored when the retail profile has
+            // STATUS.TTRACE_EN clear.
+            if (inst.encoding != Gcn::InstEncoding::SOPP || inst.control.sopp.simm != 0)
+                return bad();
+            op.op = Op::Nop;
+            break;
         case Opcode::S_TRAP:
             // Retail execution has no installed shader trap handler. Sea
             // Islands converts S_TRAP to a NOP when STATUS.TRAP_EN is clear.
@@ -1469,6 +1480,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 return bad();
             if (const auto mode = Gcn::ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
                 op = {Op::ScalarReadFloatMode, dst.code, field.offset, field.width, *mode};
+            } else if (Gcn::IsKnownZeroModeField(field)) {
+                op = {Op::SImm, dst.code, 0, 0, 0};
             } else if (Gcn::IsLogicalWaveStatusField(field)) {
                 op = {Op::ScalarReadStatus, dst.code, field.offset, field.width, 0};
             } else if (Gcn::IsTrapExceptionField(field)) {

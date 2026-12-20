@@ -20,9 +20,11 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
         // A cross-workgroup rendezvous is not a Vulkan workgroup barrier.
         return LogMissingOpcode(inst);
     case Opcode::S_TTRACEDATA:
-        // Trace-buffer side effects are not represented by the native SSA
-        // ABI. A warning followed by a successful no-op changes observables.
-        return LogMissingOpcode(inst);
+        // The retail profile has STATUS.TTRACE_EN clear, so the ISA ignores
+        // shader-generated trace data.
+        if (inst.encoding != InstEncoding::SOPP || inst.control.sopp.simm != 0)
+            return LogMissingOpcode(inst);
+        return;
     case Opcode::S_SETPRIO:
         return LogMissingOpcode(inst);
     case Opcode::S_INCPERFLEVEL:
@@ -121,6 +123,10 @@ void Translator::S_GETREG_B32(const GcnInst& inst) {
                           (static_cast<u32>(runtime_info.props.fp_denorm_mode16_64) << 2);
     if (const auto mode = ReadInitialFloatMode(field, fp32_mode, fp64_mode)) {
         SetDst(inst.dst[0], ir.Imm32(*mode));
+        return;
+    }
+    if (IsKnownZeroModeField(field)) {
+        SetDst(inst.dst[0], ir.Imm32(0u));
         return;
     }
 
