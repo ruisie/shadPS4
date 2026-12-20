@@ -54,33 +54,6 @@ TEST(VirtualGcn, DecodesScalarBranchAndVectorMove) {
     }
 }
 
-TEST(VirtualGcn, VirtualizesFedMoveAsBitPreservingVectorMove) {
-    const u32 raw[] = {
-        0x7E001202u, // v_mov_fed_b32 v0, v2 (ECC injection is not guest-visible)
-        0xBF810000u, // s_endpgm
-    };
-    Shader::Gcn::GcnCodeSlice slice(raw, raw + std::size(raw));
-    Shader::Gcn::GcnDecodeContext decoder;
-    std::vector<Shader::Gcn::GcnInst> decoded;
-    while (!slice.atEnd())
-        decoded.push_back(decoder.decodeInstruction(slice));
-    ASSERT_EQ(decoded.size(), 2u);
-    EXPECT_EQ(decoded[0].opcode, Shader::Gcn::Opcode::V_MOV_FED_B32);
-
-    const auto program = CompileVirtualProgram(decoded);
-    ASSERT_TRUE(program) << static_cast<int>(program.status) << " at " << program.byte_pc;
-    ASSERT_EQ(program.code.size(), 2u);
-    EXPECT_EQ(program.code[0].op, Op::VMove);
-
-    WaveState wave(64);
-    for (Word lane = 0; lane < Width; ++lane)
-        wave.SetVector(2, lane, 0x7f800001u + lane);
-    ASSERT_EQ(Shader::Virtual::Run(wave, program.code, 4), Status::Halted);
-    EXPECT_EQ(wave.vector_defined[0], ValidMask(64));
-    for (Word lane = 0; lane < Width; ++lane)
-        EXPECT_EQ(wave.vgpr[0][lane], 0x7f800001u + lane);
-}
-
 TEST(VirtualGcn, RejectsUnsupportedAndMidInstructionBranches) {
     using namespace Shader::Gcn;
     GcnInst unsupported{};

@@ -360,8 +360,7 @@ inline std::optional<std::vector<GeometryCopyAttribute>> ParseVirtualGeometryCop
                 return std::nullopt;
             sgpr[d.code] = ~*a;
             break;
-        case Opcode::V_MOV_B32:
-        case Opcode::V_MOV_FED_B32: {
+        case Opcode::V_MOV_B32: {
             const auto& src = inst.src[0];
             if (!Vector(d) || !Vector(src) || !loads[src.code])
                 return std::nullopt;
@@ -488,7 +487,7 @@ inline std::optional<ModifierFunction> DecodeModifierFunction(Gcn::Opcode opcode
     using F=ModifierFunction;
     switch(opcode){
     case Opcode::V_MOV_B32:
-    case Opcode::V_MOV_FED_B32:return F::Move;
+        return F::Move;
     case Opcode::V_NOT_B32:return F::Not;
     case Opcode::V_AND_B32:return F::And;
     case Opcode::V_OR_B32:return F::Or;
@@ -1990,20 +1989,9 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             break;
         }
         case Opcode::V_MOV_B32:
-        case Opcode::V_MOV_FED_B32:
             if (!Vector(dst)) {
                 return bad();
             }
-            if (inst.opcode == Opcode::V_MOV_FED_B32 &&
-                ((inst.encoding != Gcn::InstEncoding::VOP1 &&
-                  inst.encoding != Gcn::InstEncoding::VOP3) ||
-                 a.input_modifier.abs || a.input_modifier.neg || a.input_modifier.neg_hi ||
-                 dst.output_modifier.clamp || dst.output_modifier.multiplier != 0.f))
-                return bad();
-            // FED injects an ECC double-bit fault into the destination VGPR
-            // without changing the shader-visible data or raising an
-            // exception. The host has no ECC injection path, so keep the
-            // specified data move and omit only that unobservable fault.
             if (Vector(a) || Scalar(a)) {
                 op = {Op::VMove, dst.code, a.code, Scalar(a) ? 1u : 0u};
             } else if (const auto imm = Immediate(a)) {
