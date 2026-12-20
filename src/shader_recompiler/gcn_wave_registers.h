@@ -39,6 +39,7 @@ inline constexpr std::uint32_t StatusScc = 1u << 0;
 inline constexpr std::uint32_t StatusPrivileged = 1u << 5;
 inline constexpr std::uint32_t StatusTrapEnabled = 1u << 6;
 inline constexpr std::uint32_t StatusThreadTraceEnabled = 1u << 7;
+inline constexpr std::uint32_t StatusInThreadGroup = 1u << 11;
 inline constexpr std::uint32_t StatusCondDebugUser = 1u << 20;
 inline constexpr std::uint32_t StatusCondDebugSystem = 1u << 21;
 inline constexpr std::uint32_t StatusInBarrier = 1u << 12;
@@ -49,7 +50,8 @@ inline constexpr std::uint32_t StatusVccZero = 1u << 10;
 inline constexpr std::uint32_t StatusValid = 1u << 16;
 inline constexpr std::uint32_t LogicalWaveStatus =
     StatusScc | StatusPrivileged | StatusTrapEnabled | StatusThreadTraceEnabled |
-    StatusExecZero | StatusVccZero | StatusInBarrier | StatusHalted | StatusTrapPending |
+    StatusExecZero | StatusVccZero | StatusInThreadGroup | StatusInBarrier | StatusHalted |
+    StatusTrapPending |
     StatusValid | StatusCondDebugUser | StatusCondDebugSystem;
 
 constexpr bool IsFloatModeField(HardwareRegisterField field) {

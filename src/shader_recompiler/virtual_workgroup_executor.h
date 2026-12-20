@@ -1515,6 +1515,9 @@ public:
         for (unsigned base = 0; base < invocations; base += Width) {
             waves.emplace_back(std::min(Width, invocations - base));
         }
+        const bool multiple_waves = waves.size() > 1;
+        for (auto& wave : waves)
+            wave.in_thread_group = multiple_waves;
         waiting.resize(waves.size());
         lds.resize(lds_bytes / sizeof(Word));
         defined.resize(lds.size());

@@ -129,6 +129,12 @@ void Translator::S_GETREG_B32(const GcnInst& inst) {
         SetDst(inst.dst[0], ir.Imm32(0u));
         return;
     }
+    if (field.reg == StatusRegister &&
+        ((field.Mask() << field.offset) & StatusInThreadGroup) != 0u) {
+        // Host subgroup width is not the guest wave count. Send this field
+        // through the virtual workgroup executor, which has the full count.
+        return LogMissingOpcode(inst);
+    }
 
     if (!IsLogicalWaveStatusField(field)) {
         // A hardware register outside the explicitly modeled initial modes and

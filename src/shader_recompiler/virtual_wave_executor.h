@@ -66,6 +66,7 @@ struct WaveState {
     std::uint16_t float_mode_override{};
     Word sleep_ticks{};
     Word priority{};
+    bool in_thread_group{};
     // Only TRAPSTS.EXCP[8:0] is represented. Any operation that can raise an
     // exception or memory trap invalidates the snapshot until V_CLREXCP.
     Word exception_status{};
@@ -1758,7 +1759,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
             return Status::UndefinedInput;
         const Word status = (s.scc ? Gcn::StatusScc : 0u) |
                             (!s.exec ? Gcn::StatusExecZero : 0u) |
-                            (!s.vcc ? Gcn::StatusVccZero : 0u) | Gcn::StatusValid;
+                            (!s.vcc ? Gcn::StatusVccZero : 0u) |
+                            (s.in_thread_group ? Gcn::StatusInThreadGroup : 0u) |
+                            Gcn::StatusValid;
         s.SetScalar(i.dst, field.Read(status));
         return next();
     }
