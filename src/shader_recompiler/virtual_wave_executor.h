@@ -241,6 +241,10 @@ constexpr bool Half16Ternary(Half16Function fn) {
 constexpr bool Half16Unary(Half16Function fn) {
     return fn == Half16Function::Reciprocal || fn == Half16Function::Sqrt;
 }
+constexpr bool Half16NonfiniteInputsSupported(Half16Function fn) {
+    return (fn >= Half16Function::Add && fn <= Half16Function::Mul) ||
+           fn == Half16Function::Mad || Half16Unary(fn);
+}
 constexpr bool Half16Floating(Half16Function fn) {
     return (fn >= Half16Function::Min3 && fn <= Half16Function::Mad) || Half16Unary(fn);
 }
@@ -2322,8 +2326,8 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                     if (flags & (1u << (20 + k)))
                         half ^= 0x8000u;
                     half = Float16::Flush(half, mode & 4u);
-                    // NaN ordering is not a certified PS4 contract.
-                    if ((half & 0x7fffu) > Float16::Infinity)
+                    if ((half & 0x7fffu) > Float16::Infinity &&
+                        !Half16NonfiniteInputsSupported(fn))
                         return Status::UndefinedInput;
                 }
                 operands[k] = half;

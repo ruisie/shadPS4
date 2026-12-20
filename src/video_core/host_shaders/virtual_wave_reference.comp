@@ -5145,7 +5145,7 @@ bool fp16_admissible(uint fn, uint a, uint b, uint c, uint mode) {
     a = fp16_flush(a & 0xffffu, (mode & 4u) != 0u);
     b = fp16_flush(b & 0xffffu, (mode & 4u) != 0u);
     c = fp16_flush(c & 0xffffu, (mode & 4u) != 0u);
-    if (fn == 6u) return true;
+    if (fn <= 2u || fn == 5u || fn == 6u) return true;
     if ((a & 0x7fffu) > 0x7c00u || (b & 0x7fffu) > 0x7c00u)
         return false;
     if (fn == 0u || fn == 1u || fn == 5u)
@@ -5220,15 +5220,23 @@ uint fp16_eval(uint fn, uint a, uint b, uint c, uint mode) {
         a = tmp;
         fn = 1u;
     }
-    if (fn == 0u || fn == 1u) {
-        if (fn == 1u) b ^= 0x8000u;
-        return fp16_infinity(a) ? a : fp16_infinity(b) ? b : fp16_add(a, b, mode);
+    if (fn <= 2u) {
+        bool nan_a=(a&0x7fffu)>0x7c00u,nan_b=(b&0x7fffu)>0x7c00u;
+        if(nan_a&&(a&0x0200u)==0u)return a|0x0200u;
+        if(nan_b&&(b&0x0200u)==0u)return b|0x0200u;
+        if(nan_a)return a|0x0200u;
+        if(nan_b)return b|0x0200u;
+        if(fn==2u) {
+            uint aa=a&0x7fffu,bb=b&0x7fffu;
+            if((aa==0x7c00u&&bb==0u)||(bb==0x7c00u&&aa==0u))return 0x7e00u;
+            if(aa==0x7c00u||bb==0x7c00u)return ((a^b)&0x8000u)|0x7c00u;
+            return fp16_mul(a,b,mode);
+        }
+        if(fn==1u)b^=0x8000u;
+        if(fp16_infinity(a)&&fp16_infinity(b)&&((a^b)&0x8000u)!=0u)return 0x7e00u;
+        return fp16_infinity(a)?a:fp16_infinity(b)?b:fp16_add(a,b,mode);
     }
     if (fn == 6u) return fp16_fma(a, b, c, mode);
-    if (fn == 2u) {
-        if (fp16_infinity(a) || fp16_infinity(b)) return ((a ^ b) & 0x8000u) | 0x7c00u;
-        return fp16_mul(a, b, mode);
-    }
     uint order_a = (a & 0x8000u) != 0u ? a ^ 0xffffu : a | 0x8000u;
     uint order_b = (b & 0x8000u) != 0u ? b ^ 0xffffu : b | 0x8000u;
     uint value = ((order_a < order_b) == (fn == 3u)) ? a : b;
@@ -5486,6 +5494,9 @@ bool half16_control_valid(uint flags, uint third_source, uint second_source) {
     if (fn == 12u && (flags & ((1u << 18u) | (1u << 21u))) != 0u) return false;
     return true;
 }
+bool half16_nonfinite_inputs_supported(uint fn) {
+    return (fn >= 6u && fn <= 9u) || fn == 13u || fn == 18u || fn == 19u;
+}
 
 uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
     uint flags = imm.x, fn = (flags & 7u) | (((flags >> 24u) & 3u) << 3u);
@@ -5521,7 +5532,8 @@ uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {
                 if ((flags & (1u << (17u+k))) != 0u) half_value &= 0x7fffu;
                 if ((flags & (1u << (20u+k))) != 0u) half_value ^= 0x8000u;
                 half_value = fp16_flush(half_value,(mode & 4u) != 0u);
-                if ((half_value & 0x7fffu) > 0x7c00u) return UNDEFINED_INPUT;
+                if ((half_value & 0x7fffu) > 0x7c00u && !half16_nonfinite_inputs_supported(fn))
+                    return UNDEFINED_INPUT;
             }
             operands[k] = half_value;
         }

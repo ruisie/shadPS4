@@ -125,7 +125,8 @@ constexpr bool Admissible(Function function, Word a, Word b, Word mode, Word c =
     a = Flush(a & 0xffffu, mode & 4u);
     b = Flush(b & 0xffffu, mode & 4u);
     c = Flush(c & 0xffffu, mode & 4u);
-    if (function == Function::Fused)
+    if (function <= Function::Mul || function == Function::SubReverse ||
+        function == Function::Fused)
         return true;
     const auto nan = [](Word value) { return (value & ~Sign) > Infinity; };
     if (nan(a) || nan(b))
@@ -214,17 +215,29 @@ constexpr Word Evaluate(Function function, Word a, Word b, Word mode, Word c = 0
         std::swap(a, b);
         function = Function::Sub;
     }
-    if (function == Function::Add || function == Function::Sub) {
-        b ^= function == Function::Sub ? Sign : 0u;
+    if (function <= Function::Mul) {
+        const auto nan = [](Word value) { return (value & ~Sign) > Infinity; };
+        const auto signaling = [&](Word value) { return nan(value) && !(value & (Hidden >> 1)); };
+        if (signaling(a)) return QuietNan(a);
+        if (signaling(b)) return QuietNan(b);
+        if (nan(a)) return QuietNan(a);
+        if (nan(b)) return QuietNan(b);
+        if (function == Function::Mul) {
+            const Word a_abs = a & ~Sign, b_abs = b & ~Sign;
+            if ((a_abs == Infinity && b_abs == 0) || (b_abs == Infinity && a_abs == 0))
+                return QuietNan(Infinity);
+            if (a_abs == Infinity || b_abs == Infinity)
+                return ((a ^ b) & Sign) | Infinity;
+            return Mul(a, b, mode);
+        }
+        if (function == Function::Sub)
+            b ^= Sign;
+        if (IsInfinity(a) && IsInfinity(b) && ((a ^ b) & Sign))
+            return QuietNan(Infinity);
         return IsInfinity(a) ? a : IsInfinity(b) ? b : Add(a, b, mode);
     }
     if (function == Function::Fused)
         return Fma(a, b, c, mode);
-    if (function == Function::Mul) {
-        if (IsInfinity(a) || IsInfinity(b))
-            return ((a ^ b) & Sign) | Infinity;
-        return Mul(a, b, mode);
-    }
     switch (function) {
     case Function::Min:
     case Function::Max: {
