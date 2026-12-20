@@ -736,6 +736,8 @@ constexpr bool ValidModifiers(Function f, Word modifiers) {
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
     if (f <= Function::Mul)
         return true;
+    if (f >= Function::Trunc && f <= Function::RoundEven)
+        return true;
     if (IsNormalizedPack(f)) return !IsNan(a) && !IsNan(b);
     if (ExtendedApproximation(f)) return ExtendedApproximationAdmissible(f, a, mode);
     if (Approximation(f)) return ApproximationAdmissible(f, a, mode);
@@ -895,7 +897,7 @@ constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
                                                      static_cast<Word>(Function::Byte0ToF32));
     a = FlushInput(a, mode);
     if (f >= Function::Trunc)
-        return RoundIntegral(f, a);
+        return IsNan(a) ? QuietNan(a) : RoundIntegral(f, a);
     b = FlushInput(b, mode);
     return f == Function::Mul ? Mul(a, b, mode) : Add(a, f == Function::Sub ? b ^ Sign : b, mode);
 }

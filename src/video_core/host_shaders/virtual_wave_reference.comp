@@ -2448,6 +2448,7 @@ bool fp_valid_modifiers(uint f,uint modifiers) {
 }
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
     if(f<=2u)return true;
+    if(f>=3u&&f<=6u)return true;
     if(fp_is_normalized_pack(f))return !fp_nan(a)&&!fp_nan(b);
     if(fp_extended_approximation(f))return fp_extended_approximation_valid(f,a,mode);
     if(fp_approximation(f))return fp_approximation_admissible(f,a,mode);
@@ -2543,7 +2544,7 @@ uint fp_eval(uint f,uint a,uint b,uint mode) {
         return fp32_to_int(fp_round_integral(5u,a),true);
     }
     a=fp_flush(a,mode);
-    if(f>=3u)return fp_round_integral(f,a);
+    if(f>=3u)return fp_nan(a)?a|0x00400000u:fp_round_integral(f,a);
     b=fp_flush(b,mode);
     return f==2u?fp_mul(a,b,mode):fp_add(a,f==1u?b^0x80000000u:b,mode);
 }
@@ -3562,6 +3563,8 @@ uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
                fp64_add(a,floor_value^uvec2(0u,0x80000000u),mode);
     }
     b=fp64_flush(b,mode);
+    if(f>=2u&&f<=5u)
+        return fp64_nan(a)?uvec2(a.x,a.y|0x00080000u):fp64_integral(f,a);
     if (f == 0u) {
         if(fp64_signaling_nan(a))return uvec2(a.x,a.y|0x00080000u);
         if(fp64_signaling_nan(b))return uvec2(b.x,b.y|0x00080000u);
@@ -3783,7 +3786,7 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
     a = fp64_flush(a, mode);
     if (f >= 10u && f <= 13u) return fp64_finite(a);
     b = fp64_flush(b, mode);
-    if (f <= 1u) return true;
+    if (f <= 5u) return true;
     bool root = f == 6u || f == 7u || f == 14u || f == 15u || f == 16u;
     if ((fp64_nan(a) || fp64_nan(b)) && !root) return false;
     if (f == 0u) return !fp64_infinity(a) || !fp64_infinity(b) || all(equal(a, b));

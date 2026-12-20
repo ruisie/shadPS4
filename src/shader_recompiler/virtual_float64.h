@@ -248,6 +248,8 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
         return floor == a ? 0 : Add(a, floor ^ Sign, mode);
     }
     b=Flush(b,mode);
+    if (f >= Function::Trunc && f <= Function::RoundEven)
+        return IsNaN(a) ? QuietNaN(a) : Integral(f, a);
     if (f == Function::Add) {
         if (IsSignalingNaN(a)) return QuietNaN(a);
         if (IsSignalingNaN(b)) return QuietNaN(b);
@@ -476,7 +478,8 @@ constexpr bool ReciprocalAdmissible(Bits x) {
     return Normal(x)&&Exponent(x)>=2&&Exponent(x)<=2044;
 }
 constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
-    if (f == Function::Add || f == Function::Mul)
+    if (f == Function::Add || f == Function::Mul ||
+        (f >= Function::Trunc && f <= Function::RoundEven))
         return true;
     if ((f == Function::Min || f == Function::Max) && (IsSubnormal(a) || IsSubnormal(b)))
         return false;
