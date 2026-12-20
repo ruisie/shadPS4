@@ -239,9 +239,8 @@ enum class UnaryFunction : Word { Reciprocal, Sqrt };
 constexpr bool UnaryAdmissible(UnaryFunction fn, Word value, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
     if ((value & ~Sign) > Infinity)
-        return false;
-    return fn == UnaryFunction::Reciprocal || !(value & Sign) || !(value & ~Sign) ||
-           value == (Sign | Infinity);
+        return true;
+    return fn == UnaryFunction::Reciprocal || fn == UnaryFunction::Sqrt;
 }
 
 // Exact binary16 division of one by a nonzero magnitude using a
@@ -249,6 +248,8 @@ constexpr bool UnaryAdmissible(UnaryFunction fn, Word value, Word mode) {
 // reciprocal approximation tolerance is a separate verification gate.
 constexpr Word Reciprocal(Word value, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
+    if ((value & ~Sign) > Infinity)
+        return QuietNan(value);
     const Word sign = value & Sign;
     if (!(value & ~Sign))
         return sign | Infinity;
@@ -281,7 +282,9 @@ constexpr Word Sqrt(Word value, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
     if (!(value & ~Sign) || value == Infinity)
         return value;
-    if (value == (Sign | Infinity))
+    if ((value & ~Sign) > Infinity)
+        return QuietNan(value);
+    if (value & Sign)
         return QuietNan(Infinity);
     const auto [significand, biased] = Normalize(value);
     const int exponent = biased - 15;

@@ -2176,18 +2176,23 @@ uint fp_sqrt(uint input_value,uint mode) {
 bool fp_approximation(uint f) { return f>=FP_RCP&&f<=FP_RSQ; }
 bool fp_approximation_admissible(uint f,uint a,uint mode) {
     a=fp_flush(a,mode);
+    if((a&0x7fffffffu)>0x7f800000u)return true;
     if(f==FP_RCP) {
         uint mag=a&0x7fffffffu,exp=(a>>23u)&255u;
         return mag==0u||mag==0x7f800000u||(exp>=2u&&exp<=252u);
     }
+    if((a&0x80000000u)!=0u)return true;
     return (a&0x7fffffffu)==0u||a==0x7f800000u||(fp_finite(a)&&(a&0x80000000u)==0u);
 }
 uint fp_eval_approximation(uint f,uint a,uint mode) {
     a=fp_flush(a,mode);
+    if((a&0x7fffffffu)>0x7f800000u)return a|0x00400000u;
     if(f==FP_RCP) {
         if((a&0x7fffffffu)==0x7f800000u)return a&0x80000000u;
+        if((a&0x7fffffffu)==0u)return (a&0x80000000u)|0x7f800000u;
         return fp_divide(0x3f800000u,a,mode);
     }
+    if((a&0x80000000u)!=0u&&(a&0x7fffffffu)!=0u)return 0x7fc00000u;
     uint root=fp_sqrt(a,mode);
     if(f==FP_SQRT)return root;
     return root==0x7f800000u?0u:fp_divide(0x3f800000u,root,mode);
@@ -5296,6 +5301,7 @@ bool fp16_unambiguous_mad(uint a, uint b, uint c, uint mode, out uint result) {
 // half type, subgroup size, or host floating-point mode is required.
 uint fp16_reciprocal(uint value, uint mode) {
     value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
+    if ((value & 32767u) > 0x7c00u) return value | 0x0200u;
     uint sign_bit = value & 32768u;
     if ((value & 32767u) == 0u) return sign_bit | 0x7c00u;
     if (fp16_infinity(value)) return sign_bit;
@@ -5321,7 +5327,8 @@ uint fp16_reciprocal(uint value, uint mode) {
 uint fp16_sqrt(uint value, uint mode) {
     value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
     if ((value & 32767u) == 0u || value == 0x7c00u) return value;
-    if (value == 0xfc00u) return 0x7e00u;
+    if ((value & 32767u) > 0x7c00u) return value | 0x0200u;
+    if ((value & 32768u) != 0u) return 0x7e00u;
     uint sig;
     int biased;
     fp16_normalize(value, sig, biased);
@@ -5344,8 +5351,8 @@ uint fp16_sqrt(uint value, uint mode) {
 }
 bool fp16_unary_admissible(uint fn,uint value,uint mode) {
     value=fp16_flush(value&65535u,(mode&4u)!=0u);
-    if((value&32767u)>0x7c00u)return false;
-    return fn==18u||(value&32768u)==0u||(value&32767u)==0u||value==0xfc00u;
+    if((value&32767u)>0x7c00u)return true;
+    return fn==18u||fn==19u;
 }
 bool half16_unary(uint fn) { return fn == 18u || fn == 19u; }
 bool half16_floating(uint fn) {

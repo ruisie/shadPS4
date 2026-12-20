@@ -284,6 +284,8 @@ constexpr Word Sqrt(Word input, Word mode) {
     input = FlushInput(input, mode);
     if ((input & ~Sign) == 0 || input == Infinity)
         return input;
+    if (IsNan(input) || (input & Sign))
+        return QuietNan(input & Sign ? Infinity : input);
     const auto normalized = Normalize(input);
     const int exp = normalized.exp - 127;
     const unsigned odd = static_cast<unsigned>(exp) & 1u;
@@ -308,23 +310,30 @@ constexpr bool Approximation(Function f) {
 }
 constexpr bool ApproximationAdmissible(Function f, Word a, Word mode) {
     a = FlushInput(a, mode);
+    if (IsNan(a))
+        return true;
     if (f == Function::Reciprocal) {
         if ((a & ~Sign) == 0 || (a & ~Sign) == Infinity)
             return true;
         const Word exp = (a >> 23) & 255u;
         return exp >= 2 && exp <= 252;
     }
+    if (a & Sign)
+        return true;
     return !(a & ~Sign) || a == Infinity || a == (Sign | Infinity) ||
            (Finite(a) && !(a & Sign));
 }
 constexpr Word EvalApproximation(Function f, Word a, Word mode) {
     a = FlushInput(a, mode);
     constexpr Word one = 0x3f800000u;
+    if (IsNan(a))
+        return QuietNan(a);
     if (f == Function::Reciprocal) {
         if ((a & ~Sign) == Infinity) return a & Sign;
+        if ((a & ~Sign) == 0) return (a & Sign) | Infinity;
         return Divide(one, a, mode);
     }
-    if (a == (Sign | Infinity))
+    if ((a & Sign) && (a & ~Sign))
         return QuietNan(Infinity);
     const Word root = Sqrt(a, mode);
     if (f == Function::Sqrt) return root;
