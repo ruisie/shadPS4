@@ -6251,7 +6251,11 @@ uint step_wave(uint w) {
         words[base + PC] = pc + 1u;
         return ADVANCED;
     }
-    if (may_change_exception_status(op)) words[base + EXCEPTION_STATUS_KNOWN] = 0u;
+    // Empty EXEC suppresses lane-generated FP and memory events. Scalar
+    // memory operations still execute for the wave and remain conservative.
+    if (may_change_exception_status(op) &&
+        (!is_vector_op(op, dst, imm.x) || !empty_mask(exec_mask)))
+        words[base + EXCEPTION_STATUS_KNOWN] = 0u;
     if (words[base + FLOAT_MODE_OVERRIDE] != 0u && op != SCALAR_READ_FLOAT_MODE &&
         op != SCALAR_WRITE_FLOAT_MODE && op != SCALAR_READ_TRAP_STATUS &&
         op != CLEAR_EXCEPTIONS)

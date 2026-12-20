@@ -1687,7 +1687,9 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         ++s.pc;
         return Status::Advanced;
     };
-    if (MayChangeExceptionStatus(i.op))
+    // An empty EXEC issues no vector FP or memory operation, so it cannot
+    // change lane-generated status. Scalar memory operations remain wave-wide.
+    if (MayChangeExceptionStatus(i.op) && (!IsVectorInstruction(i) || s.exec))
         s.exception_status_known = false;
     if (s.float_mode_override && i.op != Op::ScalarReadFloatMode &&
         i.op != Op::ScalarWriteFloatMode && i.op != Op::ScalarReadTrapStatus &&

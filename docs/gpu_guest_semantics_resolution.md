@@ -91,7 +91,7 @@ carry/exception の観測範囲が一致した後。
   ISA 12-72 の CLREXCP は SIMD 内の wave exception state を消去する。公開 Sea Islands
   ISA の TRAPSTS register code 3 と EXCP[8:0] を実装対象にする。例外源ごとの sticky bit
   記録は未実装なので FP/メモリ演算後の読み出しは拒否し、CLREXCP 後だけ既知の 0 を返す。
-  MODE.EXCP_EN の trap delivery は handler/restart がなく admission で拒否する。
+  TRAPSTS.EXCP_EN[18:12] と EXCP_CYCLE、trap handler は backing を持たず、対応する register field は拒否する。
 
 ## CD と Graphics 実機データ
 

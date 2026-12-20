@@ -82,7 +82,7 @@ VGPR 値が未定義なら状態を失敗として返す。特殊 SGPR や特権
   `kill 1 → kill 0 → export` で export が残ることが候補の期待値。
   CLREXCP は wave-local sticky exception state の `TRAPSTS.EXCP[8:0]` を 0 にする。
   個別例外源の記録がない間は status を unknown とし、read を拒否する。clear 後は
-  known-zero として扱う。trap injection と `MODE.EXCP_EN` delivery は未実装なので拒否する。
+  known-zero として扱う。TRAPSTS.EXCP_EN[18:12]、EXCP_CYCLE と trap handler は未実装で、対応する register field は拒否する。
   SENDMSGHALT は既存で扱えるメッセージを一度送った後に停止状態へ移る。resume 対応時も
   その PC のメッセージを再送しない。
 - **S_MEMTIME**。実機クロック周波数がない virtual 経路は、Workgroup の scheduler slot を
