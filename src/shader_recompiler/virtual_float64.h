@@ -151,6 +151,10 @@ constexpr Bits ClampInfinity(Bits value) {
 constexpr void Normalize(Bits x, Bits& sig, int& exp);
 constexpr Bits Scale(Bits input, Word exponent, Word mode) {
     input = Flush(input, mode);
+    if (IsNaN(input))
+        return QuietNaN(input);
+    if (IsZero(input) || IsInfinity(input))
+        return input;
     Bits sig; int exp;
     Normalize(input, sig, exp);
     if (!sig)
@@ -478,6 +482,8 @@ constexpr bool ReciprocalAdmissible(Bits x) {
     return Normal(x)&&Exponent(x)>=2&&Exponent(x)<=2044;
 }
 constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
+    if (f == Function::Ldexp)
+        return true;
     if (f == Function::Add || f == Function::Mul ||
         (f >= Function::Trunc && f <= Function::RoundEven))
         return true;

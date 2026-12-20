@@ -346,6 +346,8 @@ constexpr Word EvaluateUnary(UnaryFunction fn, Word value, Word mode) {
 
 constexpr Word Ldexp(Word value, Word exponent_bits, Word mode) {
     value = Flush(value & 0xffffu, mode & 4u);
+    if ((value & ~Sign) > Infinity)
+        return QuietNan(value);
     if (!(value & ~Sign) || IsInfinity(value))
         return value;
     const int power = static_cast<int>(exponent_bits & 32767u) -

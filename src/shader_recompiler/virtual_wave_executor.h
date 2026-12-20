@@ -243,7 +243,7 @@ constexpr bool Half16Unary(Half16Function fn) {
 }
 constexpr bool Half16NonfiniteInputsSupported(Half16Function fn) {
     return (fn >= Half16Function::Add && fn <= Half16Function::Mul) ||
-           fn == Half16Function::Mad || Half16Unary(fn);
+           fn == Half16Function::Ldexp || fn == Half16Function::Mad || Half16Unary(fn);
 }
 constexpr bool Half16Floating(Half16Function fn) {
     return (fn >= Half16Function::Min3 && fn <= Half16Function::Mad) || Half16Unary(fn);

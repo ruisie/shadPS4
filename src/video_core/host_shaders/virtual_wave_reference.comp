@@ -2247,6 +2247,8 @@ uint fp_flush_output(uint x,uint mode) {
 }
 uint fp_scale(uint a,uint exponent,uint mode) {
     a=fp_flush(a,mode);
+    if(fp_nan(a))return a|0x00400000u;
+    if((a&0x7fffffffu)==0u||(a&0x7fffffffu)==0x7f800000u)return a;
     uint sig;int exp;
     fp_normalize(a,sig,exp);
     if(sig==0u)return a&0x80000000u;
@@ -2456,7 +2458,7 @@ bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
     if(f==FP_LEGACY_MIN||f==FP_LEGACY_MAX)return !fp_nan(b);
     if((f>=7u&&f<=17u)||f==FP_OFFSET_I4)return true;
     if(f==FP_MIN||f==FP_MAX)return !fp_nan(a)&&!fp_nan(b);
-    if(f==FP_LDEXP)return fp_finite(a);
+    if(f==FP_LDEXP)return true;
     if(f==FP_FLOOR_I32||f==FP_RPI_I32) {
         if(!fp_finite(a))return false;
         a=fp_flush(a,mode);
@@ -3482,6 +3484,8 @@ uvec2 fp64_clamp_infinity(uvec2 value) {
 void fp64_normalize(uvec2 x,out uvec2 sig,out int exp);
 uvec2 fp64_scale(uvec2 a,uint exponent,uint mode) {
     a=fp64_flush(a,mode);
+    if(fp64_nan(a))return uvec2(a.x,a.y|0x00080000u);
+    if(fp64_zero(a)||fp64_infinity(a))return a;
     uvec2 sig;int exp;fp64_normalize(a,sig,exp);
     if(empty_mask(sig))return uvec2(0u,a.y&0x80000000u);
     int delta=clamp(int(exponent),-4096,4096);
@@ -3784,7 +3788,8 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
         (((a.y & 0x7ff00000u) == 0u && !fp64_zero(a)) ||
          ((b.y & 0x7ff00000u) == 0u && !fp64_zero(b)))) return false;
     a = fp64_flush(a, mode);
-    if (f >= 10u && f <= 13u) return fp64_finite(a);
+    if (f == 13u) return true;
+    if (f >= 10u && f <= 12u) return fp64_finite(a);
     b = fp64_flush(b, mode);
     if (f <= 5u) return true;
     bool root = f == 6u || f == 7u || f == 14u || f == 15u || f == 16u;
@@ -5389,6 +5394,7 @@ void order_half16(inout uint a, inout uint b) {
 }
 uint fp16_ldexp(uint value, uint exponent_bits, uint mode) {
     value = fp16_flush(value & 65535u, (mode & 4u) != 0u);
+    if ((value & 32767u) > 0x7c00u) return value | 0x0200u;
     if ((value & 32767u) == 0u || fp16_infinity(value))
         return value;
     int power = int(exponent_bits & 32767u) - int(exponent_bits & 32768u);
@@ -5495,7 +5501,7 @@ bool half16_control_valid(uint flags, uint third_source, uint second_source) {
     return true;
 }
 bool half16_nonfinite_inputs_supported(uint fn) {
-    return (fn >= 6u && fn <= 9u) || fn == 13u || fn == 18u || fn == 19u;
+    return (fn >= 6u && fn <= 9u) || fn == 12u || fn == 13u || fn == 18u || fn == 19u;
 }
 
 uint step_half16(uint base, uvec2 mask, uint dst, uint a, uint b, uvec2 imm) {

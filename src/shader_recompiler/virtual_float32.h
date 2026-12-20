@@ -485,6 +485,10 @@ constexpr Word FrexpMantissa(Word a, Word mode) {
 }
 constexpr Word Scale(Word a, Word exponent, Word mode) {
     a = FlushInput(a, mode);
+    if (IsNan(a))
+        return QuietNan(a);
+    if ((a & ~Sign) == Infinity || !(a & ~Sign))
+        return a;
     const auto n = Normalize(a);
     if (!n.sig)
         return a & Sign;
@@ -749,7 +753,7 @@ constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
     if (f == Function::Min || f == Function::Max)
         return !IsNan(a) && !IsNan(b);
     if (f == Function::Ldexp)
-        return Finite(a);
+        return true;
     if (f == Function::RoundPlusHalfToI32 || f == Function::FloorToI32) {
         // Only finite values with defined signed conversion are admitted.
         // Keep the integer saturation/exception profile of CVT_I32 separate.
