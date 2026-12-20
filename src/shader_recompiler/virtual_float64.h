@@ -560,16 +560,25 @@ constexpr std::optional<Bits> DivisionFixup(Bits quotient, Bits denominator, Bit
                                             : quotient & ~Sign;
     return FlushOutput(magnitude | sign, mode);
 }
-constexpr bool FmaAdmissible(Bits a, Bits b, Bits c, Word mode) {
-    a = Flush(a, mode);
-    b = Flush(b, mode);
-    if (IsNaN(a) || IsNaN(b) || IsNaN(c)) return false;
-    if (!(IsInfinity(a) || IsInfinity(b))) return true;
-    return !IsZero(a) && !IsZero(b) && (!IsInfinity(c) || !((a ^ b ^ c) & Sign));
+constexpr bool FmaAdmissible(Bits, Bits, Bits, Word) {
+    return true;
 }
 constexpr Bits Fma(Bits a,Bits b,Bits c,Word mode,int scale=0) {
     a=Flush(a,mode);b=Flush(b,mode);c=Flush(c,mode);
-    if (IsInfinity(a) || IsInfinity(b)) return ((a ^ b) & Sign) | Infinity;
+    if (IsSignalingNaN(a)) return QuietNaN(a);
+    if (IsSignalingNaN(b)) return QuietNaN(b);
+    if (IsSignalingNaN(c)) return QuietNaN(c);
+    if (IsNaN(a)) return QuietNaN(a);
+    if (IsNaN(b)) return QuietNaN(b);
+    if (IsNaN(c)) return QuietNaN(c);
+    const bool a_infinite = IsInfinity(a), b_infinite = IsInfinity(b);
+    if (a_infinite || b_infinite) {
+        const Bits product_sign = (a ^ b) & Sign;
+        if ((a_infinite && IsZero(b)) || (b_infinite && IsZero(a)) ||
+            (IsInfinity(c) && ((c ^ product_sign) & Sign)))
+            return Bits{0x7ff8000000000000ull};
+        return product_sign | Infinity;
+    }
     if (IsInfinity(c)) return c;
     Bits sa,sb,sc;int ea,eb,ec;
     Normalize(a,sa,ea);Normalize(b,sb,eb);Normalize(c,sc,ec);

@@ -214,6 +214,23 @@ constexpr Word Fma(Word a, Word b, Word c, Word mode, int scale = 0) {
     a = FlushInput(a, mode);
     b = FlushInput(b, mode);
     c = FlushInput(c, mode);
+    if (IsSignalingNan(a)) return QuietNan(a);
+    if (IsSignalingNan(b)) return QuietNan(b);
+    if (IsSignalingNan(c)) return QuietNan(c);
+    if (IsNan(a)) return QuietNan(a);
+    if (IsNan(b)) return QuietNan(b);
+    if (IsNan(c)) return QuietNan(c);
+    const bool a_infinite = (a & ~Sign) == Infinity;
+    const bool b_infinite = (b & ~Sign) == Infinity;
+    if (a_infinite || b_infinite) {
+        const Word product_sign = (a ^ b) & Sign;
+        if ((a_infinite && (b & ~Sign) == 0) || (b_infinite && (a & ~Sign) == 0) ||
+            ((c & ~Sign) == Infinity && ((c ^ product_sign) & Sign)))
+            return 0x7fc00000u;
+        return product_sign | Infinity;
+    }
+    if ((c & ~Sign) == Infinity)
+        return c;
     const auto na = Normalize(a), nb = Normalize(b), nc = Normalize(c);
     Word sign = (a ^ b) & Sign, cs = c & Sign;
     if (!na.sig || !nb.sig) {
@@ -764,6 +781,8 @@ constexpr bool ValidTernary(Ternary f, Word a, Word b, Word c, Word mode) {
     if (f == Ternary::LegacyMultiplyAdd)
         return Finite(c) && LegacyMultiplyAdmissible(a,b,mode) &&
                Finite(LegacyMultiply(a,b,mode));
+    if (f == Ternary::Fused)
+        return true;
     if (!Finite(a) || !Finite(b) || !Finite(c))
         return false;
     if (f == Ternary::MultiplyAdd)
