@@ -961,6 +961,12 @@ struct VirtualSampledImage {
             case vk::Format::eR32G32Sint:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 32, 2);
                 break;
+            case vk::Format::eR32G32B32Uint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 32, 3);
+                break;
+            case vk::Format::eR32G32B32Sint:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Sint, 32, 3);
+                break;
             case vk::Format::eR32G32B32A32Uint:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Uint, 32, 4);
                 break;
@@ -1025,6 +1031,9 @@ struct VirtualSampledImage {
                 break;
             case vk::Format::eR32G32Sfloat:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 2);
+                break;
+            case vk::Format::eR32G32B32Sfloat:
+                linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 3);
                 break;
             case vk::Format::eR32G32B32A32Sfloat:
                 linear = Tex::PlainFormat(Tex::ComponentEncoding::Float32, 32, 4);
@@ -1125,6 +1134,70 @@ struct VirtualSampledImage {
             return linear && linear->Integer();
         }
 
+        bool ReinterpretPackedInteger(AmdGpu::DataFormat data_format,
+                                      AmdGpu::NumberFormat number_format) {
+            namespace Tex = Shader::Virtual::Texture;
+            if (!AmdGpu::IsInteger(number_format))
+                return true;
+            if (!linear || compressed || srgb || linear->bytes != 2)
+                return false;
+
+            // Vulkan exposes the guest's 16-bit packed integer textures with
+            // normalized VkFormats. Keep their physical field positions, but
+            // decode each field as an integer before applying the guest
+            // descriptor swizzle. The packed VkFormat mapping is deliberately
+            // checked against the guest data format to avoid reinterpreting an
+            // unrelated two-byte image.
+            constexpr std::array<unsigned, 3> rgb565_bits{5, 6, 5};
+            constexpr std::array<unsigned, 3> rgb565_offsets{11, 5, 0};
+            constexpr std::array<unsigned, 4> rgba5551_bits{5, 5, 5, 1};
+            constexpr std::array<unsigned, 4> argb1555_offsets{10, 5, 0, 15};
+            constexpr std::array<unsigned, 4> rgba5551_offsets{11, 6, 1, 0};
+            constexpr std::array<unsigned, 4> rgba4444_bits{4, 4, 4, 4};
+            constexpr std::array<unsigned, 4> bgra4444_offsets{4, 8, 12, 0};
+
+            unsigned components = 0;
+            const unsigned* bits = nullptr;
+            const unsigned* offsets = nullptr;
+            switch (data_format) {
+            case AmdGpu::DataFormat::Format5_6_5:
+                components = 3;
+                bits = rgb565_bits.data();
+                offsets = rgb565_offsets.data();
+                break;
+            case AmdGpu::DataFormat::Format1_5_5_5:
+                components = 4;
+                bits = rgba5551_bits.data();
+                offsets = argb1555_offsets.data();
+                break;
+            case AmdGpu::DataFormat::Format5_5_5_1:
+                components = 4;
+                bits = rgba5551_bits.data();
+                offsets = rgba5551_offsets.data();
+                break;
+            case AmdGpu::DataFormat::Format4_4_4_4:
+                components = 4;
+                bits = rgba4444_bits.data();
+                offsets = bgra4444_offsets.data();
+                break;
+            default:
+                return true;
+            }
+            if (linear->Components() != components)
+                return false;
+            const auto encoding = number_format == AmdGpu::NumberFormat::Sint
+                                      ? Tex::ComponentEncoding::Sint
+                                      : Tex::ComponentEncoding::Uint;
+            for (unsigned channel = 0; channel < components; ++channel) {
+                auto& field = linear->fields[channel];
+                if (field.encoding != Tex::ComponentEncoding::Unorm ||
+                    field.width != bits[channel] || field.offset != offsets[channel])
+                    return false;
+                field.encoding = encoding;
+            }
+            return true;
+        }
+
         u64 LayerBytes(u32 width, u32 height) const {
             namespace Tex = Shader::Virtual::Texture;
             if (compressed)
@@ -1211,8 +1284,9 @@ struct VirtualSampledImage {
 
         Desc desc(sharp, Shader::ImageResource{.is_depth = depth, .is_array = layered});
         const auto expected = desc.info;
-        const auto format = Format::Describe(expected.pixel_format);
-        if (!format || (one_d && format->compressed) ||
+        auto format = Format::Describe(expected.pixel_format);
+        if (!format || !format->ReinterpretPackedInteger(sharp.GetDataFmt(), sharp.GetNumberFmt()) ||
+            (one_d && format->compressed) ||
             (!depth && format->Integer() != AmdGpu::IsInteger(sharp.GetNumberFmt())) ||
             bool(format->compressed) != bool(expected.props.is_block) ||
             !expected.guest_size || bool(expected.props.is_depth) != depth ||
@@ -1381,6 +1455,10 @@ struct VirtualStorageImage {
         case vk::Format::eR32G32Uint:
         case vk::Format::eR32G32Sint:
             return 2;
+        case vk::Format::eR32G32B32Sfloat:
+        case vk::Format::eR32G32B32Uint:
+        case vk::Format::eR32G32B32Sint:
+            return 3;
         case vk::Format::eR32G32B32A32Sfloat:
         case vk::Format::eR32G32B32A32Uint:
         case vk::Format::eR32G32B32A32Sint:
@@ -1422,38 +1500,79 @@ struct VirtualStorageImage {
         if (!layout)
             return std::nullopt;
         const bool guest_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+        const auto raw_data_format = AmdGpu::DataFormat(sharp.data_format);
+        // Format10_10_10_2 is remapped to Vulkan's A2B10G10R10 view format,
+        // whose logical field order differs from the guest's raw packed word.
+        // Virtual image execution uses the R32_UINT snapshot and decodes the
+        // original field layout itself, so only this exact remap may bypass
+        // the normal host-view field equivalence check.
+        const bool raw_10_10_10_2 =
+            raw_data_format == AmdGpu::DataFormat::Format10_10_10_2 &&
+            sharp.GetDataFmt() == AmdGpu::DataFormat::Format2_10_10_10;
+        // Format11_11_10 shares the physical dword and Vulkan view of
+        // Format10_11_11, but its guest channel 0/2 widths are reversed.
+        // Decode the raw word with the guest codec instead of trusting the
+        // host view's remapped channel interpretation.
+        const bool raw_11_11_10 =
+            raw_data_format == AmdGpu::DataFormat::Format11_11_10 &&
+            sharp.GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
+            sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float;
         // The replay kernel modifies a raw snapshot, not a native storage
         // image atomic. Preserve the float view instead of requesting an
         // integer-atomic compatibility reinterpretation from the cache.
         Desc desc(sharp, Shader::ImageResource{.is_atomic = atomic && guest_integer,
                                               .is_array = array, .is_written = written});
         const auto& info = desc.info;
-        const auto canonical = VirtualSampledImage::Format::Describe(info.pixel_format);
+        auto canonical = VirtualSampledImage::Format::Describe(info.pixel_format);
+        if (canonical &&
+            !canonical->ReinterpretPackedInteger(sharp.GetDataFmt(), sharp.GetNumberFmt()) &&
+            !raw_10_10_10_2 && !raw_11_11_10)
+            return std::nullopt;
         const auto integer = canonical && canonical->Integer() ? canonical->linear : std::nullopt;
         if (guest_integer != integer.has_value() ||
-            (integer && sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format)))
+            (integer && sharp.GetDataFmt() != raw_data_format && !raw_10_10_10_2 &&
+             !raw_11_11_10))
             return std::nullopt;
         const auto converted = Shader::Virtual::StorageImageFormat::Decode(descriptor[1]);
         const auto linear = canonical && !canonical->srgb ? canonical->linear : std::nullopt;
+        const bool host_10_10_10_2 =
+            info.pixel_format == vk::Format::eA2B10G10R10UnormPack32 ||
+            info.pixel_format == vk::Format::eA2B10G10R10SnormPack32 ||
+            info.pixel_format == vk::Format::eA2B10G10R10UintPack32 ||
+            info.pixel_format == vk::Format::eA2B10G10R10SintPack32;
+        const bool host_10_11_11 = info.pixel_format == vk::Format::eB10G11R11UfloatPack32;
         // Restrict to plain identity-layout formats. A Vulkan-compatible
         // reinterpretation, remapped packed format or missing channel cannot
         // be used as a writable canonical normalized image.
         if (converted) {
-            if (!linear || linear->bytes != converted->format.Bytes() ||
-                linear->Components() != converted->format.components ||
-                sharp.GetDataFmt() != AmdGpu::DataFormat(sharp.data_format))
-                return std::nullopt;
-            for (u32 c = 0; c < linear->Components(); ++c) {
-                const auto& field = linear->fields[c];
-                using Encoding = Shader::Virtual::Texture::ComponentEncoding;
-                if (field.width != converted->format.FieldBits(c) ||
-                    field.offset != converted->format.FieldShift(c) ||
-                    field.encoding != (converted->format.number == 0u ? Encoding::Unorm :
-                        converted->format.number == 1u ? Encoding::Snorm :
-                        converted->format.number == 4u ? Encoding::Uint :
-                        converted->format.number == 5u ? Encoding::Sint :
-                        converted->format.packed_format ? Encoding::UnsignedFloat : Encoding::Float16))
+            if (raw_10_10_10_2) {
+                if (!host_10_10_10_2 || !linear || linear->bytes != 4 ||
+                    linear->Components() != 4 ||
+                    converted->format.packed_format != 8 || converted->format.Bytes() != 4)
                     return std::nullopt;
+            } else if (raw_11_11_10) {
+                if (!host_10_11_11 || !linear || linear->bytes != 4 ||
+                    linear->Components() != 3 || converted->format.packed_format != 7 ||
+                    converted->format.Bytes() != 4)
+                    return std::nullopt;
+            } else {
+                if (!linear || linear->bytes != converted->format.Bytes() ||
+                    linear->Components() != converted->format.components ||
+                    sharp.GetDataFmt() != raw_data_format)
+                    return std::nullopt;
+                for (u32 c = 0; c < linear->Components(); ++c) {
+                    const auto& field = linear->fields[c];
+                    using Encoding = Shader::Virtual::Texture::ComponentEncoding;
+                    if (field.width != converted->format.FieldBits(c) ||
+                        field.offset != converted->format.FieldShift(c) ||
+                        field.encoding != (converted->format.number == 0u ? Encoding::Unorm :
+                            converted->format.number == 1u ? Encoding::Snorm :
+                            converted->format.number == 4u ? Encoding::Uint :
+                            converted->format.number == 5u ? Encoding::Sint :
+                            converted->format.packed_format == 20u ? Encoding::SharedExponent :
+                            converted->format.packed_format ? Encoding::UnsignedFloat : Encoding::Float16))
+                        return std::nullopt;
+                }
             }
         }
         const u32 components = converted ? converted->format.components :
@@ -1559,6 +1678,10 @@ struct VirtualStorageImage {
         case vk::Format::eR32G32Uint:
         case vk::Format::eR32G32Sint:
             return 8;
+        case vk::Format::eR32G32B32Sfloat:
+        case vk::Format::eR32G32B32Uint:
+        case vk::Format::eR32G32B32Sint:
+            return 12;
         case vk::Format::eR32G32B32A32Sfloat:
         case vk::Format::eR32G32B32A32Uint:
         case vk::Format::eR32G32B32A32Sint:
@@ -1574,6 +1697,7 @@ struct VirtualStorageImage {
         case 2: return vk::Format::eR16Uint;
         case 4: return vk::Format::eR32Uint;
         case 8: return vk::Format::eR32G32Uint;
+        case 12: return vk::Format::eR32G32B32Uint;
         case 16: return vk::Format::eR32G32B32A32Uint;
         default: return format;
         }
@@ -1691,8 +1815,25 @@ struct VirtualStorageImage {
                                      inst.op == V::Op::ImageStore2D);
         }
         const u32 mask = (1u << components) - 1;
-        if (inst.op == V::Op::ImageStore2D)
-            return (inst.imm & 15u) == mask;
+        if (inst.op == V::Op::ImageStore2D) {
+            // GCN Format5_9_9_9 exposes image reads only. Keep its codec for
+            // snapshots and writable alias projections, but reject a store
+            // issued through this read-only view.
+            if (converted_format && converted_format->format.packed_format == 20u)
+                return false;
+            const u32 write_mask = inst.imm & 15u;
+            if (!write_mask || (write_mask & ~mask) ||
+                (write_mask & (write_mask + 1u)) != 0u)
+                return false;
+            // Canonical storage codecs preserve untouched fields in the same
+            // texel and validate the complete source image before writeback.
+            // Permit dmask writes to those codecs; formats without that
+            // round-trip guarantee still require a full texel replacement.
+            const auto coherent = V::CoherentImageCodec::Decode(descriptor[1]);
+            return (converted_format && converted_format->format.typed &&
+                    converted_format->format.packed_format != 20u) ||
+                   (coherent && coherent->raw32) || write_mask == mask;
+        }
         if (inst.op == V::Op::ImageLoad2D) {
             const bool sampled = inst.imm & 16u;
             const bool query = inst.imm & 131072u;
@@ -2561,6 +2702,15 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool tessellated =
         tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHs;
     const bool geometry = tess_geometry || regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs;
+    const u32 raster_stream = regs.vgt_strmout_config.rast_stream;
+    const bool streamout_enabled = geometry &&
+        (regs.vgt_strmout_config.streamout_0_en || regs.vgt_strmout_config.streamout_1_en ||
+         regs.vgt_strmout_config.streamout_2_en || regs.vgt_strmout_config.streamout_3_en ||
+         regs.vgt_strmout_buffer_config.raw);
+    const bool streamout_raster_mask =
+        geometry && regs.vgt_strmout_config.use_rast_stream_mask;
+    if (geometry && raster_stream > 3)
+        return false;
     const bool tess_point_input = tessellated &&
                                   regs.tess_config.topology == AmdGpu::TessellationTopology::Point;
     const bool tess_line_input = tessellated &&
@@ -2654,7 +2804,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool indirect_local_data = tessellated && indirect_base_registers;
     // Replay uses bounded attachments and late ordered merging.
     if ((!tessellated && !geometry && regs.stage_enable.raw != AmdGpu::ShaderStageEnable::Vs) ||
-        regs.vgt_strmout_config.raw ||
+        streamout_enabled || streamout_raster_mask ||
         (!indirect && (!regs.num_indices || regs.num_indices > 4096 ||
                        regs.num_instances.NumInstances() > 16)) ||
         (!color_disabled && regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal) ||
@@ -3015,6 +3165,22 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         case vk::Format::eA2B10G10R10UnormPack32:
             target.format = F::ColorFormat::Unorm1010102;
             break;
+        case vk::Format::eA2B10G10R10SnormPack32:
+            target.format = F::ColorFormat::Snorm1010102;
+            break;
+        case vk::Format::eA2B10G10R10UintPack32:
+            target.format = F::ColorFormat::Uint1010102;
+            break;
+        case vk::Format::eA2B10G10R10SintPack32:
+            target.format = F::ColorFormat::Sint1010102;
+            break;
+        case vk::Format::eE5B9G9R9UfloatPack32:
+            if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format5_9_9_9 ||
+                cb.GetFixedNumberFormat() != AmdGpu::NumberFormat::Float)
+                return false;
+            target.format = F::ColorFormat::E5B9G9R9;
+            channels = 3;
+            break;
         case vk::Format::eB10G11R11UfloatPack32:
             if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format10_11_11)
                 return false;
@@ -3022,21 +3188,76 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             channels = 3;
             break;
         case vk::Format::eR5G6B5UnormPack16:
-            target.format = F::ColorFormat::Unorm565;
+            if (cb.GetDataFmt() != AmdGpu::DataFormat::Format5_6_5)
+                return false;
+            switch (cb.GetNumberFmt()) {
+            case AmdGpu::NumberFormat::Unorm:
+                target.format = F::ColorFormat::Unorm565;
+                break;
+            case AmdGpu::NumberFormat::Uint:
+                target.format = F::ColorFormat::Uint565;
+                break;
+            case AmdGpu::NumberFormat::Sint:
+                target.format = F::ColorFormat::Sint565;
+                break;
+            default:
+                return false;
+            }
             channels = 3;
             break;
         case vk::Format::eA1R5G5B5UnormPack16:
-            if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format1_5_5_5)
+            if (cb.GetDataFmt() != AmdGpu::DataFormat::Format1_5_5_5)
                 return false;
-            target.format = F::ColorFormat::Unorm5551;
+            switch (cb.GetNumberFmt()) {
+            case AmdGpu::NumberFormat::Unorm:
+                target.format = F::ColorFormat::Unorm5551;
+                break;
+            case AmdGpu::NumberFormat::Uint:
+                // Vulkan has no packed 1:5:5:5 UINT attachment. The physical
+                // image remains the same 16-bit word; the virtual merger
+                // treats its fields as integer exports and never blends them.
+                target.format = F::ColorFormat::Uint5551;
+                break;
+            case AmdGpu::NumberFormat::Sint:
+                target.format = F::ColorFormat::Sint5551;
+                break;
+            default:
+                return false;
+            }
             break;
         case vk::Format::eR5G5B5A1UnormPack16:
             if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format5_5_5_1)
                 return false;
-            target.format = F::ColorFormat::Unorm5551AlphaLow;
+            switch (cb.GetNumberFmt()) {
+            case AmdGpu::NumberFormat::Unorm:
+                target.format = F::ColorFormat::Unorm5551AlphaLow;
+                break;
+            case AmdGpu::NumberFormat::Uint:
+                target.format = F::ColorFormat::Uint5551AlphaLow;
+                break;
+            case AmdGpu::NumberFormat::Sint:
+                target.format = F::ColorFormat::Sint5551AlphaLow;
+                break;
+            default:
+                return false;
+            }
             break;
         case vk::Format::eB4G4R4A4UnormPack16:
-            target.format = F::ColorFormat::Unorm4444;
+            if (AmdGpu::DataFormat(cb.info.format) != AmdGpu::DataFormat::Format4_4_4_4)
+                return false;
+            switch (cb.GetNumberFmt()) {
+            case AmdGpu::NumberFormat::Unorm:
+                target.format = F::ColorFormat::Unorm4444;
+                break;
+            case AmdGpu::NumberFormat::Uint:
+                target.format = F::ColorFormat::Uint4444;
+                break;
+            case AmdGpu::NumberFormat::Sint:
+                target.format = F::ColorFormat::Sint4444;
+                break;
+            default:
+                return false;
+            }
             break;
         case vk::Format::eR32G32B32A32Sfloat:
             target.format = F::ColorFormat::Float32;
@@ -3059,13 +3280,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             return false;
         }
         const auto color_layout = F::ColorAttachmentLayout::Describe(target.format, channels);
-        if (!color_layout || AmdGpu::NumComponents(AmdGpu::DataFormat(cb.info.format)) != channels)
+        const u32 guest_components = AmdGpu::NumComponents(AmdGpu::DataFormat(cb.info.format));
+        if (!color_layout ||
+            (guest_components != channels &&
+             !(target.format == F::ColorFormat::E5B9G9R9 && guest_components == 4)))
             return false;
         target.write_mask = mapping.ApplyMask(mask & export_masks[t]) & color_layout->PresentMask();
         if (!target.write_mask) {
             target.format = F::ColorFormat::None;
             continue;
         }
+        if (target.format == F::ColorFormat::E5B9G9R9 && target.write_mask != 7u)
+            return false;
         const u32 texel_bytes = color_layout->bytes_per_pixel;
         // Use a dword per narrow multisample texel to avoid sharing SSBO
         // words across invocations. Single-sample copies stay tightly packed.
@@ -3073,9 +3299,14 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         const u32 bytes_per_pixel = color_multisampled ? std::max(4u, texel_bytes) : texel_bytes;
         auto sample_view_format = desc.info.pixel_format;
         if (color_multisampled) {
-            // Three-component formats have no compatible single-channel
-            // storage view for the integer sample transfer path.
-            if (channels == 3 || !instance.IsMultisampleStorageImageSupported())
+            // Three-component packed dwords may use a raw R32_UINT view, but
+            // unpacked RGB must not be widened across adjacent texels.
+            const auto raw_dword = vk::Format::eR32Uint;
+            const bool packed_rgb_dword = channels == 3 && texel_bytes == sizeof(u32) &&
+                VideoCore::IsVulkanFormatCompatible(desc.info.pixel_format, raw_dword) &&
+                VideoCore::IsVulkanFormatCompatible(raw_dword, desc.info.pixel_format);
+            if ((channels == 3 && !packed_rgb_dword) ||
+                !instance.IsMultisampleStorageImageSupported())
                 return false;
             if ((texel_bytes < 4 || texel_bytes == 8) &&
                 !instance.IsStorageImageExtendedFormatsSupported())
@@ -3093,12 +3324,18 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             if (!instance.IsFormatSupported(sample_view_format,
                                             vk::FormatFeatureFlagBits2::eStorageImage))
                 return false;
+            if (!VideoCore::IsVulkanFormatCompatible(desc.info.pixel_format, sample_view_format) ||
+                !VideoCore::IsVulkanFormatCompatible(sample_view_format, desc.info.pixel_format))
+                return false;
         }
         const auto& blend = regs.blend_control[t];
         const u32 rop3 = static_cast<u32>(regs.color_control.rop3);
         const bool blend_enabled = blend.enable && !cb.info.blend_bypass;
+        if (target.format == F::ColorFormat::E5B9G9R9 &&
+            (blend_enabled || rop3 != 0xccu))
+            return false;
         if (F::PackedUnorm16Color(target.format) &&
-            (blend_enabled || cb.GetFixedNumberFormat() != AmdGpu::NumberFormat::Unorm))
+            cb.GetNumberFmt() != AmdGpu::NumberFormat::Unorm)
             return false;
         if ((blend_enabled && (integer_color || export_masks[t] != 15u)) ||
             !F::SupportsGuestColorLogic(rop3, target.format, blend_enabled, blend.disable_rop3))
@@ -3982,7 +4219,12 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const bool pos_w = addr.pos_w_float_ena && ena.pos_w_float_ena;
     const bool coverage = addr.sample_coverage_ena && ena.sample_coverage_ena;
     const bool position_input = pos_x || pos_y || pos_z || pos_w;
-    if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena || addr.ancillary_ena ||
+    // Packed ancillary exposes SampleIndex and Layer together. The replay
+    // supplies both fields from its explicit sample-group/layer identity;
+    // pixel-rate multisample execution cannot provide a unique sample ID.
+    const bool ancillary = addr.ancillary_ena && ena.ancillary_ena;
+    if (addr.persp_pull_model_ena || addr.line_stipple_tex_ena ||
+        (ancillary && multisampled && !sample_rate) ||
         addr.pos_fixed_pt_ena ||
         (multisampled && !sample_rate && (addr.persp_sample_ena || addr.linear_sample_ena)) ||
         (position_input && (baryc.pos_float_location == 3 ||
@@ -4040,6 +4282,7 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     builtin(addr.front_face_ena, ena.front_face_ena,
             regs.barycentric_control.front_face_all_bits ? R::FragmentBuiltin::FrontFaceInteger
                                                         : R::FragmentBuiltin::FrontFaceFloat);
+    builtin(addr.ancillary_ena, ancillary, R::FragmentBuiltin::Ancillary);
     builtin(addr.sample_coverage_ena, coverage, R::FragmentBuiltin::Coverage);
     std::vector<u32> es_parameters;
     if (geometry) {
@@ -5402,6 +5645,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
             (gs_output_special_targets & V::GeometrySpecialMisc) != 0,
             (gs_output_special_targets & V::GeometrySpecialClipCull0) != 0,
             (gs_output_special_targets & V::GeometrySpecialClipCull1) != 0);
+        geometry_stage.raster_stream = raster_stream;
+        geometry_stage.output_stream_mask = 0;
+        for (const auto& inst : gs.code) {
+            if (inst.op == V::Op::GeometryEmit) {
+                const u32 stream = static_cast<u32>(
+                    (inst.imm & V::GeometryEmitStreamMask) >> V::GeometryEmitStreamShift);
+                geometry_stage.output_stream_mask |= 1u << stream;
+            }
+        }
+        if (!geometry_stage.output_stream_mask)
+            geometry_stage.output_stream_mask = 1;
         if (geometry_synchronized) {
             // Geometry uses the same primitive grouping for GWS scheduling
             // and the draw-wide VMEM ownership trace.
@@ -5417,7 +5671,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
                         ++lanes;
                     }
                     while (lanes > 1 &&
-                           u64{lanes} * gs.max_vertices * stride > 500000u) {
+                           u64{lanes} * std::popcount(geometry_stage.output_stream_mask) *
+                               gs.max_vertices * stride > 500000u) {
                         --lanes;
                     }
                     geometry_wave_lanes.push_back(lanes);

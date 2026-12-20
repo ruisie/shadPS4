@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -867,6 +868,25 @@ struct FormattedBufferLayout {
     bool typed;
     Word packed_format{};
 
+    static std::optional<FormattedBufferLayout> DecodeImageFormat(Word data, Word number,
+                                                                   Word swizzle) {
+        if (data == 34) {
+            if (number != 7)
+                return std::nullopt;
+            return FormattedBufferLayout{4, 3, number, swizzle, true, 20};
+        }
+        if (data >= 16 && data <= 19) {
+            if (number != 0 && number != 1 && number != 4 && number != 5)
+                return std::nullopt;
+            // A one-bit SNORM alpha has no positive endpoint. Keep that
+            // descriptor outside this codec instead of inventing a mapping.
+            if ((data == 17 || data == 18) && number == 1)
+                return std::nullopt;
+            return FormattedBufferLayout{2, data == 16 ? 3u : 4u, number, swizzle, true, data};
+        }
+        return Decode(data | (number << 4), 0);
+    }
+
     static std::optional<FormattedBufferLayout> Decode(Word encoding, Word descriptor) {
         const Word code = encoding & 15u;
         const bool typed = code != 0;
@@ -899,6 +919,8 @@ struct FormattedBufferLayout {
     }
 
     Word Bytes() const {
+        if (packed_format >= 16 && packed_format <= 19)
+            return 2;
         return packed_format ? 4u : components * component_bytes;
     }
 
@@ -908,11 +930,24 @@ struct FormattedBufferLayout {
         case 7: return channel == 0 ? 10u : 11u;
         case 8: return channel == 0 ? 2u : 10u;
         case 9: return channel == 3 ? 2u : 10u;
+        case 16: return channel == 1 ? 6u : 5u;
+        case 17:
+        case 18: return channel == 3 ? 1u : 5u;
+        case 19: return 4u;
+        case 20: return 9u;
         default: return component_bytes * 8;
         }
     }
 
     Word FieldShift(Word channel) const {
+        switch (packed_format) {
+        case 16: return std::array{11u, 5u, 0u}[channel];
+        case 17: return std::array{10u, 5u, 0u, 15u}[channel];
+        case 18: return std::array{11u, 6u, 1u, 0u}[channel];
+        case 19: return std::array{4u, 8u, 12u, 0u}[channel];
+        case 20: return channel * 9u;
+        default: break;
+        }
         Word shift = 0;
         for (Word k = 0; k < channel; ++k)
             shift += FieldBits(k);
@@ -925,6 +960,12 @@ struct FormattedBufferLayout {
 
     static Word FieldMask(Word bits) {
         return bits == 32 ? ~Word{0} : (1u << bits) - 1u;
+    }
+
+    static Word DecodeSharedExponent(Word packed, Word channel) {
+        const Word mantissa = (packed >> (channel * 9u)) & 0x1ffu;
+        const int exponent = static_cast<int>(packed >> 27u) - 24;
+        return std::bit_cast<Word>(std::ldexp(static_cast<float>(mantissa), exponent));
     }
 
     // 10- and 11-bit unsigned floating values have the binary16 exponent
@@ -1003,6 +1044,8 @@ struct FormattedBufferLayout {
     std::optional<Word> Encode(Word value, Word channel = 0) const {
         if (channel >= components)
             return std::nullopt;
+        if (packed_format == 20)
+            return std::nullopt;
         const Word bits = FieldBits(channel);
         if (packed_format && number == 7)
             return EncodeUnsignedFloat(value, bits);
@@ -1040,7 +1083,10 @@ struct FormattedBufferLayout {
 
     void Store(std::span<Word> data, Word address, Word channel, Word value) const {
         if (packed_format) {
-            const Word shift = FieldShift(channel);
+            const Word pixel_shift = packed_format >= 16 && packed_format <= 19
+                                         ? (address & 2u) * 8u
+                                         : 0u;
+            const Word shift = FieldShift(channel) + pixel_shift;
             const Word mask = FieldMask(FieldBits(channel));
             auto& target = data[address / 4];
             target = (target & ~(mask << shift)) | ((value & mask) << shift);
@@ -1069,12 +1115,18 @@ struct FormattedBufferLayout {
         const Word component = typed ? select - 4 : (select - 4) % components;
         if (component >= components)
             return 0;
+        if (packed_format == 20)
+            return DecodeSharedExponent(data[address / 4], component);
         const Word bits = FieldBits(component);
         const Word mask = FieldMask(bits);
         const Word at = packed_format ? address : address + component * component_bytes;
         if (bits == 32)
             return data[at / 4];
-        const Word shift = packed_format ? FieldShift(component) : (at & 3u) * 8;
+        const Word pixel_shift = packed_format >= 16 && packed_format <= 19
+                                     ? (address & 2u) * 8u
+                                     : 0u;
+        const Word shift = packed_format ? FieldShift(component) + pixel_shift :
+                                           (at & 3u) * 8;
         const Word value = (data[at / 4] >> shift) & mask;
         if (number == 7)
             return packed_format ? DecodeUnsignedFloat(value, bits) :
@@ -1097,14 +1149,19 @@ struct StorageImageFormat {
     static std::optional<StorageImageFormat> Decode(Word descriptor_word1) {
         const Word data = (descriptor_word1 >> 20u) & 63u;
         const Word number = (descriptor_word1 >> 26u) & 15u;
-        const bool plain = data == 1u || data == 2u || data == 3u || data == 5u ||
-                           data == 10u || data == 12u || data == 14u;
+        const bool plain = data == 1u || data == 2u || data == 3u || data == 4u ||
+                           data == 5u || data == 10u || data == 11u || data == 12u ||
+                           data == 13u || data == 14u;
         const bool integer = number == 4u || number == 5u;
-        const bool packed = (data == 6u && number == 7u) ||
-                            (data == 9u && (number <= 1u || integer));
+        const bool packed = ((data == 6u || data == 7u) && number == 7u) ||
+                            (data == 8u && (number <= 1u || integer)) ||
+                            (data == 9u && (number <= 1u || integer)) ||
+                            (data >= 16u && data <= 19u) ||
+                            (data == 34u && number == 7u);
         if (!(packed || (plain && (number <= 1u || number == 7u || integer))))
             return std::nullopt;
-        const auto layout = FormattedBufferLayout::Decode(data | (number << 4u), 0);
+        const auto layout = FormattedBufferLayout::DecodeImageFormat(
+            data, number, descriptor_word1 & 4095u);
         if (!layout || (!packed && number == 7u && layout->component_bytes != 2u))
             return std::nullopt;
         return StorageImageFormat{*layout};
@@ -1119,6 +1176,8 @@ struct StorageImageFormat {
     }
 
     std::optional<Word> Canonical(Word value, Word channel) const {
+        if (format.packed_format == 20)
+            return std::nullopt;
         const auto encoded = format.Encode(value, channel);
         if (!encoded)
             return std::nullopt;
@@ -1135,6 +1194,14 @@ struct StorageImageFormat {
         std::span<const std::uint8_t> bytes) const {
         if (bytes.size() != format.Bytes())
             return std::nullopt;
+        if (format.packed_format == 20) {
+            Word packed = 0;
+            for (Word b = 0; b < 4; ++b)
+                packed |= Word{bytes[b]} << (b * 8u);
+            return std::array{FormattedBufferLayout::DecodeSharedExponent(packed, 0),
+                              FormattedBufferLayout::DecodeSharedExponent(packed, 1),
+                              FormattedBufferLayout::DecodeSharedExponent(packed, 2), packed};
+        }
         std::array<Word, 4> raw{}, reencoded{};
         for (Word i = 0; i < bytes.size(); ++i)
             raw[i / 4] |= Word{bytes[i]} << ((i % 4) * 8);
@@ -1155,6 +1222,15 @@ struct StorageImageFormat {
         std::span<const Word> words) const {
         if (words.size() != 4)
             return std::nullopt;
+        if (format.packed_format == 20) {
+            for (Word c = 0; c < 3; ++c)
+                if (FormattedBufferLayout::DecodeSharedExponent(words[3], c) != words[c])
+                    return std::nullopt;
+            std::array<std::uint8_t, 16> bytes{};
+            for (Word b = 0; b < 4; ++b)
+                bytes[b] = static_cast<std::uint8_t>(words[3] >> (b * 8u));
+            return bytes;
+        }
         std::array<Word, 4> raw{};
         for (Word c = 0; c < format.components; ++c) {
             const auto encoded = format.Encode(words[c], c);
@@ -1805,8 +1881,11 @@ private:
         const bool emit = inst.op == Op::GeometryEmit;
         const bool halt = emit && (inst.imm & GeometryEmitHalt) != 0;
         const Word mode = static_cast<Word>(inst.imm & 3u);
+        const Word output_stream = static_cast<Word>(
+            (inst.imm & GeometryEmitStreamMask) >> GeometryEmitStreamShift);
         if (inst.b > ScalarRegisters - 4 || inst.b % 4 ||
-            (emit ? ((inst.imm & ~Word{GeometryEmitHalt | 3u}) != 0 || mode < 1 || mode > 3 ||
+            (emit ? ((inst.imm & ~Word{GeometryEmitHalt | GeometryEmitStreamMask | 3u}) != 0 ||
+                      mode < 1 || mode > 3 || output_stream > 3 ||
                       inst.a || inst.dst)
                   : (inst.dst >= VectorRegisters || inst.a >= VectorRegisters)))
             return Status::InvalidProgram;
@@ -1814,16 +1893,19 @@ private:
             return r.sgpr == inst.b &&
                    r.kind == (emit ? ResourceKind::GeometryStream : ResourceKind::GeometryInput);
         });
-        const Word header_words = emit ? 5u : 4u;
+        const Word header_words = emit ? 6u : 4u;
         if (binding == resources.end() || binding->data.size() < header_words)
             return Status::MemoryFault;
         auto data = binding->data;
         const Word capacity = data[0], targets = data[1];
         const Word special_targets = data[2];
         const Word special_components = data[3];
+        const Word output_stream_mask = emit ? data[5] : 0u;
         const auto output_layout = emit ? GraphicsOutputLayout::Decode(data[4])
                                         : std::optional<GraphicsOutputLayout>{};
-        if (emit && !output_layout)
+        if (emit && (!output_layout || !output_stream_mask ||
+                     (output_stream_mask & ~15u) ||
+                     !(output_stream_mask & (1u << output_stream))))
             return Status::InvalidProgram;
         if (special_targets & ~(GeometrySpecialMisc | GeometrySpecialClipCull0 |
                                 GeometrySpecialClipCull1))
@@ -1918,8 +2000,12 @@ private:
         } else {
             const bool vertex = (mode & 2u) != 0, cut = (mode & 1u) != 0;
             const Word stride = 1 + components;
+            const Word stream_count = std::popcount(output_stream_mask);
+            const Word stream_index = std::popcount(
+                output_stream_mask & ((1u << output_stream) - 1u));
             if (!capacity || capacity > 256 ||
-                data.size() != header_words + lanes + Mask{lanes} * capacity * stride)
+                data.size() != header_words + Mask{lanes} * stream_count +
+                                   Mask{lanes} * stream_count * capacity * stride)
                 return Status::MemoryFault;
             const auto special_bit = [](GraphicsOutputVector vector) {
                 switch (vector) {
@@ -1949,7 +2035,7 @@ private:
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                const Word count = data[header_words + lane];
+                const Word count = data[header_words + lane * stream_count + stream_index];
                 if (count > capacity || (vertex && count == capacity))
                     return Status::MemoryFault;
                 if (!vertex)
@@ -1972,8 +2058,10 @@ private:
             for (Word lane = 0; lane < lanes; ++lane) {
                 if (!(active & LaneBit(lane)))
                     continue;
-                Word count = data[header_words + lane];
-                const Word first = header_words + lanes + lane * capacity * stride;
+                Word count = data[header_words + lane * stream_count + stream_index];
+                const Word first = static_cast<Word>(
+                    header_words + Mask{lanes} * stream_count +
+                    (Mask{stream_index} * lanes + lane) * capacity * stride);
                 if (vertex) {
                     Word dest = first + count * stride;
                     data[dest++] = 0;
@@ -1995,7 +2083,7 @@ private:
                             wave.export_defined[index] &= ~LaneBit(lane);
                         }
                     }
-                    data[header_words + lane] = ++count;
+                    data[header_words + lane * stream_count + stream_index] = ++count;
                 }
                 if (cut && count)
                     data[first + (count - 1) * stride] = 1;
@@ -2516,8 +2604,10 @@ private:
         const auto packed_transfer = packed ?
             PackedImageTransfer::Describe(format_word, wave.sgpr[inst.b + 3]) :
             std::nullopt;
-        if ((packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
+        if ((format && format->format.packed_format == 20) ||
+            (packed && (!packed_transfer || !packed_transfer->Accepts(Word(payload), true))) ||
             (format && atomic) ||
+            (!atomic && !packed && (payload & (payload + 1u)) != 0u) ||
             (!packed && !format && !channel_codec && !atomic && payload == 7u) ||
             (!packed && !format && channel_codec &&
              (payload >> channel_codec->codec.format.components)))

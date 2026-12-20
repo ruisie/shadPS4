@@ -174,6 +174,8 @@ const uint IMAGE_TFE = 1u << 29u;
 const uint IMAGE_GLOBALLY_COHERENT = 1u << 30u;
 const uint IMAGE_SYSTEM_COHERENT = 1u << 31u;
 const uint GEOMETRY_EMIT_HALT = 1u << 8u;
+const uint GEOMETRY_EMIT_STREAM_SHIFT = 4u;
+const uint GEOMETRY_EMIT_STREAM_MASK = 3u << GEOMETRY_EMIT_STREAM_SHIFT;
 const uint PC = 0u, DONE = 1u, WAITING = 2u, EXEC = 3u, VCC = 5u;
 const uint VCC_DEFINED = 7u, SCC = 8u, SCC_DEFINED = 9u, SGPR = 10u;
 const uint SGPR_DEFINED = 138u, VGPR_DEFINED = 266u, VGPR = 778u;
@@ -1335,10 +1337,23 @@ uint formatted_field_bits(uint packed_format,uint component_bytes,uint channel) 
     case 7u:return channel==0u?10u:11u;
     case 8u:return channel==0u?2u:10u;
     case 9u:return channel==3u?2u:10u;
+    case 16u:return channel==1u?6u:5u;
+    case 17u:
+    case 18u:return channel==3u?1u:5u;
+    case 19u:return 4u;
+    case 20u:return 9u;
     default:return component_bytes*8u;
     }
 }
 uint formatted_field_shift(uint packed_format,uint component_bytes,uint channel) {
+    switch(packed_format) {
+    case 16u: return channel==0u?11u:channel==1u?5u:0u;
+    case 17u: return channel==0u?10u:channel==1u?5u:channel==2u?0u:15u;
+    case 18u: return channel==0u?11u:channel==1u?6u:channel==2u?1u:0u;
+    case 19u: return channel==0u?4u:channel==1u?8u:channel==2u?12u:0u;
+    case 20u: return channel*9u;
+    default: break;
+    }
     uint shift=0u;
     for(uint k=0u;k<channel;++k)
         shift+=formatted_field_bits(packed_format,component_bytes,k);
@@ -1381,7 +1396,9 @@ uint read_formatted_buffer(uint first, uint address, uint channel, uint componen
     uint bits=formatted_field_bits(packed_format,component_bytes,component);
     if (bits == 32u) return raw;
     uint mask=formatted_field_mask(bits);
-    uint shift=packed_format!=0u?formatted_field_shift(packed_format,component_bytes,component):
+    uint pixel_shift = packed_format >= 16u && packed_format <= 19u
+                           ? (address & 2u) * 8u : 0u;
+    uint shift=packed_format!=0u?formatted_field_shift(packed_format,component_bytes,component)+pixel_shift:
                                   (at&3u)*8u;
     uint value=(raw>>shift)&mask;
     if(number==7u)return fp16_to_fp32(packed_format!=0u?value<<(15u-bits):value);
@@ -1433,6 +1450,7 @@ uint encode_normalized_magnitude(uint bits, uint maximum) {
 
 bool encode_formatted_component(uint value,uint component_bytes,uint number,
                                 uint packed_format,uint channel,out uint encoded) {
+    if (packed_format == 20u) return false;
     uint bits=formatted_field_bits(packed_format,component_bytes,channel);
     if(packed_format!=0u&&number==7u)return encode_unsigned_float_field(value,bits,encoded);
     if (bits == 32u) {
@@ -1482,10 +1500,25 @@ bool storage_image_format(uint descriptor_word1, out uint component_bytes,
     case 3u: component_bytes = 1u; components = 2u; break;
     case 5u: component_bytes = 2u; components = 2u; break;
     case 6u: components = 3u; packed_format = 6u; return number == 7u;
+    case 7u: components = 3u; packed_format = 7u; return number == 7u;
+    case 8u: components = 4u; packed_format = 8u;
+        return number <= 1u || number == 4u || number == 5u;
     case 9u: components = 4u; packed_format = 9u;
         return number <= 1u || number == 4u || number == 5u;
+    case 16u: components = 3u; component_bytes = 2u; packed_format = 16u; break;
+    case 17u:
+        if (number == 1u) return false;
+        components = 4u; component_bytes = 2u; packed_format = 17u; break;
+    case 18u:
+        if (number == 1u) return false;
+        components = 4u; component_bytes = 2u; packed_format = 18u; break;
+    case 19u: components = 4u; component_bytes = 2u; packed_format = 19u; break;
+    case 34u: components = 3u; component_bytes = 4u; packed_format = 20u; return number == 7u;
     case 10u: component_bytes = 1u; components = 4u; break;
     case 12u: component_bytes = 2u; components = 4u; break;
+    case 4u: component_bytes = 4u; components = 1u; break;
+    case 11u: component_bytes = 4u; components = 2u; break;
+    case 13u: component_bytes = 4u; components = 3u; break;
     case 14u: component_bytes = 4u; components = 4u; break;
     default: return false;
     }
@@ -1504,6 +1537,12 @@ uint decode_storage_image_field(uint encoded, uint bits, uint number, uint packe
     uint maximum = number == 1u ? mask >> 1u : mask;
     uint magnitude = negative ? min(maximum, (0u - encoded) & mask) : encoded;
     return normalize_buffer_component(magnitude, maximum) | (negative ? 0x80000000u : 0u);
+}
+
+uint decode_shared_exponent_component(uint packed, uint channel) {
+    uint mantissa = (packed >> (channel * 9u)) & 0x1ffu;
+    int exponent = int(packed >> 27u) - 24;
+    return floatBitsToUint(float(mantissa) * exp2(float(exponent)));
 }
 
 bool canonicalize_storage_image(inout uvec4 values, uint mask, uint component_bytes,
@@ -1538,7 +1577,8 @@ void write_formatted_component(uint first, uint address, uint channel,
                                uint component_bytes, uint packed_format,uint value) {
     if(packed_format!=0u) {
         uint target=buffer_data+first+address/4u;
-        uint shift=formatted_field_shift(packed_format,component_bytes,channel);
+        uint shift=formatted_field_shift(packed_format,component_bytes,channel)+
+            (packed_format>=16u&&packed_format<=19u?(address&2u)*8u:0u);
         uint mask=formatted_field_mask(formatted_field_bits(packed_format,component_bytes,channel));
         words[target]=(words[target]&~(mask<<shift))|((value&mask)<<shift);
         return;
@@ -4213,7 +4253,8 @@ uint raw32_image_components(uint descriptor_word1) {
     uint data = (descriptor_word1 >> 20u) & 63u;
     uint number = (descriptor_word1 >> 26u) & 15u;
     if (number != 4u && number != 5u && number != 7u) return 0u;
-    return data == 4u ? 1u : data == 11u ? 2u : data == 14u ? 4u : 0u;
+    return data == 4u ? 1u : data == 11u ? 2u : data == 13u ? 3u :
+           data == 14u ? 4u : 0u;
 }
 
 // Match the CPU's fixed-size format set. Partial codecs are admitted
@@ -4282,8 +4323,14 @@ bool coherent_image_transfer(uint from, uint to, uvec4 source, out uvec4 target)
         (ap != 0u ? 4u : ab * ac) != (bp != 0u ? 4u : bb * bc))
         return false;
     uvec4 raw = uvec4(0u);
+    if (ap == 20u) {
+        uvec3 decoded = uvec3(decode_shared_exponent_component(source.w, 0u),
+                              decode_shared_exponent_component(source.w, 1u),
+                              decode_shared_exponent_component(source.w, 2u));
+        if (any(notEqual(decoded, source.xyz))) return false;
+        raw.x = source.w;
+    } else {
     uint a_one = ar || an == 4u || an == 5u ? 1u : 0x3f800000u;
-    uint b_one = br || bn == 4u || bn == 5u ? 1u : 0x3f800000u;
     for (uint c = 0u; c < 4u; ++c) {
         if (c >= ac) {
             if (source[c] != (c == 3u ? a_one : 0u)) return false;
@@ -4297,6 +4344,15 @@ bool coherent_image_transfer(uint from, uint to, uvec4 source, out uvec4 target)
             return false;
         raw[at / 32u] |= encoded << (at % 32u);
     }
+    }
+    if (bp == 20u) {
+        uvec3 decoded = uvec3(decode_shared_exponent_component(raw.x, 0u),
+                              decode_shared_exponent_component(raw.x, 1u),
+                              decode_shared_exponent_component(raw.x, 2u));
+        target = uvec4(decoded, raw.x);
+        return true;
+    }
+    uint b_one = br || bn == 4u || bn == 5u ? 1u : 0x3f800000u;
     target = uvec4(0u, 0u, 0u, b_one);
     for (uint c = 0u; c < bc; ++c) {
         uint bits = formatted_field_bits(bp, bb, c);
@@ -4318,6 +4374,14 @@ bool packed_image_encode(uint word1, uvec4 canonical, bool sign, out uvec4 raw) 
     if (!coherent_image_format(word1, cb, components, number, pf, raw32)) return false;
     uint bytes = pf != 0u ? 4u : cb * components;
     raw = uvec4(0u);
+    if (pf == 20u) {
+        uvec3 decoded = uvec3(decode_shared_exponent_component(canonical.w, 0u),
+                              decode_shared_exponent_component(canonical.w, 1u),
+                              decode_shared_exponent_component(canonical.w, 2u));
+        if (any(notEqual(decoded, canonical.xyz))) return false;
+        raw.x = canonical.w;
+        return true;
+    }
     uint one = raw32 || number == 4u || number == 5u ? 1u : 0x3f800000u;
     for (uint c = 0u; c < 4u; ++c) {
         if (c >= components) {
@@ -4345,6 +4409,13 @@ bool packed_image_decode(uint word1, uvec4 raw, out uvec4 canonical) {
     if (!coherent_image_format(word1, cb, components, number, pf, raw32)) return false;
     uint one = raw32 || number == 4u || number == 5u ? 1u : 0x3f800000u;
     canonical = uvec4(0u, 0u, 0u, one);
+    if (pf == 20u) {
+        canonical.xyz = uvec3(decode_shared_exponent_component(raw.x, 0u),
+                              decode_shared_exponent_component(raw.x, 1u),
+                              decode_shared_exponent_component(raw.x, 2u));
+        canonical.w = raw.x;
+        return true;
+    }
     for (uint c = 0u; c < components; ++c) {
         uint bits = formatted_field_bits(pf, cb, c);
         uint at = formatted_field_shift(pf, cb, c);
@@ -7190,8 +7261,10 @@ uint step_wave(uint w) {
         bool emit=op==GEOMETRY_EMIT;
         bool halt=emit&&(imm.x&GEOMETRY_EMIT_HALT)!=0u;
         uint mode=imm.x&3u;
+        uint output_stream=(imm.x&GEOMETRY_EMIT_STREAM_MASK)>>GEOMETRY_EMIT_STREAM_SHIFT;
         if(wave_count!=1u||b>124u||(b&3u)!=0u||imm.y!=0u||
-           (emit?((imm.x&~(GEOMETRY_EMIT_HALT|3u))!=0u||mode<1u||mode>3u||a!=0u||dst!=0u)
+           (emit?((imm.x&~(GEOMETRY_EMIT_HALT|GEOMETRY_EMIT_STREAM_MASK|3u))!=0u||
+                  mode<1u||mode>3u||output_stream>3u||a!=0u||dst!=0u)
                 :(dst>=256u||a>=256u)))return INVALID;
         uint binding=0xffffffffu;
         for(uint r=0u;r<buffer_count;++r) {
@@ -7200,13 +7273,21 @@ uint step_wave(uint w) {
         }
         if(binding==0xffffffffu)return MEMORY_FAULT;
         uint first=words[binding+4u],size=words[binding+5u];
-        uint header_words=emit?5u:4u;
+        uint header_words=emit?6u:4u;
         if(first>params.buffer_words||size>params.buffer_words-first||size<header_words)
             return MEMORY_FAULT;
         uint start=buffer_data+first,capacity=words[start],targets=words[start+1u];
         uint special_targets=words[start+2u],special_components=words[start+3u];
         uint components=4u*(1u+uint(bitCount(targets))+uint(bitCount(special_targets)));
         uint lanes=params.invocations;
+        uint output_stream_mask=emit?words[start+5u]:0u;
+        uint stream_count=emit?uint(bitCount(output_stream_mask)):0u;
+        uint stream_index=0u;
+        if(emit) {
+            if(output_stream_mask==0u||(output_stream_mask&~15u)!=0u||
+               (output_stream_mask&(1u<<output_stream))==0u)return INVALID;
+            stream_index=uint(bitCount(output_stream_mask&((1u<<output_stream)-1u)));
+        }
         if((special_targets&~7u)!=0u||(special_components&~0xfffu)!=0u)
             return INVALID;
         for(uint special=0u;special<3u;++special) {
@@ -7269,11 +7350,12 @@ uint step_wave(uint w) {
                     return INVALID;
             }
             if(capacity==0u||capacity>256u||
-               size!=5u+lanes+lanes*capacity*stride)return MEMORY_FAULT;
+               size!=6u+lanes*stream_count+lanes*stream_count*capacity*stride)
+                return MEMORY_FAULT;
             // Validate all active lanes and all required export components before
             // touching either the stream or the export-defined masks.
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
-                uint count=words[start+5u+lane];
+                uint count=words[start+6u+lane*stream_count+stream_index];
                 if(count>capacity||(vertex&&count==capacity))return MEMORY_FAULT;
                 if(!vertex)continue;
                 for(uint target=0u;target<64u;++target) {
@@ -7295,8 +7377,9 @@ uint step_wave(uint w) {
                 }
             }
             for(uint lane=0u;lane<lanes;++lane)if(lane_set(exec_mask,lane)) {
-                uint count=words[start+5u+lane];
-                uint slot=start+5u+lanes+lane*capacity*stride;
+                uint count=words[start+6u+lane*stream_count+stream_index];
+                uint slot=start+6u+lanes*stream_count+
+                          (stream_index*lanes+lane)*capacity*stride;
                 if(vertex) {
                     uint dest=slot+count*stride;
                     words[dest++]=0u;
@@ -7319,7 +7402,7 @@ uint step_wave(uint w) {
                             words[mask_at]&=~(1u<<(lane%32u));
                         }
                     }
-                    words[start+5u+lane]=++count;
+                    words[start+6u+lane*stream_count+stream_index]=++count;
                 }
                 if(cut&&count!=0u)words[slot+(count-1u)*stride]=1u;
             }
@@ -7466,8 +7549,10 @@ uint step_wave(uint w) {
         bool identity_selection = coherent_identity_selection(word1, word3);
         if ((!atom && !packed &&
              !identity_selection) ||
+            (converted_format && packed_format == 20u) ||
             (packed && !packed_image_mask(packed_word,selection_word,payload,true)) ||
             (converted_format && atom) ||
+            (!atom && !packed && (payload & (payload + 1u)) != 0u) ||
             (!packed && !converted_format && !coherent_format && !atom && payload == 7u) ||
             (!packed && !converted_format && coherent_format && !atom &&
              (payload >> physical_components)))

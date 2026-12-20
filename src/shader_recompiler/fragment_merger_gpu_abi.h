@@ -7,7 +7,7 @@
 
 namespace Shader::Fragment::GpuMerge {
 
-constexpr Raw AbiVersion = 7;
+constexpr Raw AbiVersion = 12;
 constexpr Raw ConfigWords = 137;
 constexpr Raw SampleWords = 36;
 constexpr Raw EventWords = 49;
@@ -35,6 +35,18 @@ static_assert(static_cast<Raw>(ColorFormat::Unorm565) == 16);
 static_assert(static_cast<Raw>(ColorFormat::Unorm5551) == 17);
 static_assert(static_cast<Raw>(ColorFormat::Unorm4444) == 18);
 static_assert(static_cast<Raw>(ColorFormat::Unorm5551AlphaLow) == 19);
+static_assert(static_cast<Raw>(ColorFormat::Uint1010102) == 20);
+static_assert(static_cast<Raw>(ColorFormat::Sint1010102) == 21);
+static_assert(static_cast<Raw>(ColorFormat::E5B9G9R9) == 22);
+static_assert(static_cast<Raw>(ColorFormat::Snorm1010102) == 23);
+static_assert(static_cast<Raw>(ColorFormat::Uint5551) == 24);
+static_assert(static_cast<Raw>(ColorFormat::Uint4444) == 25);
+static_assert(static_cast<Raw>(ColorFormat::Uint565) == 26);
+static_assert(static_cast<Raw>(ColorFormat::Sint565) == 27);
+static_assert(static_cast<Raw>(ColorFormat::Sint5551) == 28);
+static_assert(static_cast<Raw>(ColorFormat::Sint4444) == 29);
+static_assert(static_cast<Raw>(ColorFormat::Uint5551AlphaLow) == 30);
+static_assert(static_cast<Raw>(ColorFormat::Sint5551AlphaLow) == 31);
 
 struct Input {
     MergeStatus status = MergeStatus::Success;

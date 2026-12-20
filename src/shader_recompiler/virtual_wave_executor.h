@@ -1492,6 +1492,11 @@ inline constexpr Word ImageTfe = 1u << 29;
 inline constexpr Word ImageGloballyCoherent = 1u << 30;
 inline constexpr Word ImageSystemCoherent = 1u << 31;
 inline constexpr Word GeometryEmitHalt = 1u << 8;
+inline constexpr Word GeometryEmitStreamShift = 4;
+inline constexpr Word GeometryEmitStreamMask = 3u << GeometryEmitStreamShift;
+inline constexpr Word GeometryEmitStream(Word stream) {
+    return stream << GeometryEmitStreamShift;
+}
 inline constexpr Word GeometrySpecialMisc = 1u << 0;
 inline constexpr Word GeometrySpecialClipCull0 = 1u << 1;
 inline constexpr Word GeometrySpecialClipCull1 = 1u << 2;

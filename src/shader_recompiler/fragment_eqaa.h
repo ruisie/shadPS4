@@ -265,6 +265,23 @@ struct EqaaAnchor {
     bool operator==(const EqaaAnchor&) const = default;
 };
 
+inline std::optional<RawColor> EncodeE5Resolve(const std::array<double, 3>& total,
+                                               Raw coverage) {
+    if (!coverage)
+        return std::nullopt;
+    std::array<float, 3> average{};
+    for (Raw component = 0; component < 3; ++component) {
+        const double value = total[component] / coverage;
+        if (!std::isfinite(value) || value < 0.0 || value > 65408.0)
+            return std::nullopt;
+        average[component] = static_cast<float>(value);
+    }
+    const Raw packed = EncodeE5B9G9R9(average);
+    return RawColor{std::bit_cast<Raw>(DecodeE5B9G9R9(packed, 0)),
+                    std::bit_cast<Raw>(DecodeE5B9G9R9(packed, 1)),
+                    std::bit_cast<Raw>(DecodeE5B9G9R9(packed, 2)), packed};
+}
+
 // One target, one pixel. Physical depth and color slots are independent.
 // Coverage-to-slot assignment is supplied by a verified profile/capture.
 struct EqaaPixel {
@@ -298,6 +315,21 @@ struct EqaaPixel {
         if (!Valid() || format == ColorFormat::None ||
             !ValidColorFormat(format) || IntegerColor(format))
             return std::nullopt;
+        if (format == ColorFormat::E5B9G9R9) {
+            std::array<double, 3> total{};
+            for (Raw c = 0; c < layout.coverage; ++c) {
+                const auto color = ColorAt(c);
+                if (!color)
+                    return std::nullopt;
+                for (Raw component = 0; component < 3; ++component) {
+                    const float value = std::bit_cast<float>((*color)[component]);
+                    if (!std::isfinite(value) || value < 0.f)
+                        return std::nullopt;
+                    total[component] += value;
+                }
+            }
+            return EncodeE5Resolve(total, layout.coverage);
+        }
         std::array<double, 4> total{};
         for (Raw c = 0; c < layout.coverage; ++c) {
             const auto color = ColorAt(c);
@@ -1004,6 +1036,26 @@ inline std::optional<std::vector<RawColor>> ResolveEqaaPlane(
     const auto& plane = frame.colors[target];
     std::vector<RawColor> result(*pixels);
     for (Raw pixel = 0; pixel < *pixels; ++pixel) {
+        if (format == ColorFormat::E5B9G9R9) {
+            std::array<double, 3> total{};
+            for (Raw sample = 0; sample < frame.coverage; ++sample) {
+                const Raw slot = plane.maps[pixel][sample];
+                if (slot == UndefinedEqaaSlot)
+                    return std::nullopt;
+                const auto& value = plane.storage[std::size_t{pixel} * plane.slots + slot];
+                for (Raw component = 0; component < 3; ++component) {
+                    const float decoded = std::bit_cast<float>(value[component]);
+                    if (!std::isfinite(decoded) || decoded < 0.f)
+                        return std::nullopt;
+                    total[component] += decoded;
+                }
+            }
+            const auto resolved = EncodeE5Resolve(total, frame.coverage);
+            if (!resolved)
+                return std::nullopt;
+            result[pixel] = *resolved;
+            continue;
+        }
         std::array<double, 4> total{};
         for (Raw sample = 0; sample < frame.coverage; ++sample) {
             const Raw slot = plane.maps[pixel][sample];

@@ -1825,6 +1825,7 @@ enum class FragmentBuiltin {
     FrontFaceInteger,
     FrontFaceFloat,
     Coverage,
+    Ancillary,
 };
 struct BuiltinInput {
     Word vgpr{};
@@ -2281,6 +2282,7 @@ inline std::optional<Fragment::Point> CenterPoint(const Fragment::QuadLane& lane
 
 inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::QuadLane& lane,
                                         const ClippedTriangle& tri, bool front,
+                                        Word layer, Word sample_id,
                                         std::optional<Fragment::Point> position = std::nullopt) {
     if (kind == FragmentBuiltin::Zero)
         return 0;
@@ -2290,6 +2292,14 @@ inline std::optional<Word> BuiltinValue(FragmentBuiltin kind, const Fragment::Qu
         return Word{front};
     if (kind == FragmentBuiltin::FrontFaceFloat)
         return std::bit_cast<Word>(front ? 1.f : -1.f);
+    if (kind == FragmentBuiltin::Ancillary) {
+        // LowerPackedAncillary extracts the Liverpool sample ID from bits
+        // 8..11 and the layer index from bits 16..26. Keep the untouched
+        // fields zero, as the native Layer/SampleId built-ins do.
+        if (layer > 0x7ffu || sample_id > 0xfu)
+            return std::nullopt;
+        return (layer << 16u) | (sample_id << 8u);
+    }
     double value{};
     if (kind == FragmentBuiltin::PositionX)
         value = position ? double(position->x) / Fragment::Subpixel : lane.x + 0.5;
@@ -2355,7 +2365,8 @@ inline std::optional<WorkgroupState> PrepareDrawFragment(
                     }
                 }
                 const auto value = BuiltinValue(
-                    input.kind, record, triangle, front_face, position);
+                    input.kind, record, triangle, front_face, wave.context.layer,
+                    wave.context.sample_group, position);
                 if (!value)
                     return std::nullopt;
                 state.SetVector(input.vgpr, q * 4 + lane, *value);
@@ -4190,7 +4201,7 @@ DrawResult CollectTriangleFragments(std::span<const VertexOutput> outputs,
                                                 primitive.ordinal,
                                                 triangle.subprimitive,
                                                 0,
-                                                0,
+                                                layer,
                                                 0};
             auto coverage_line = triangle.line;
             auto stipple_line = triangle.stipple_line;
@@ -5160,6 +5171,11 @@ struct GeometryStage {
     bool input_edge_flag{};
     bool read_vertex_kill_flag{};
     GraphicsOutputLayout output_layout = GraphicsOutputLayout::AllEnabled();
+    // S_SENDMSG's stream selector is independent of the rasterization stream
+    // configured by the draw registers. Capture every stream in the private
+    // ring, then feed only this selected stream to primitive assembly.
+    Word raster_stream{};
+    Word output_stream_mask = 1;
 };
 struct GeometryResult {
     DrawStatus status = DrawStatus::Success;
@@ -5175,7 +5191,9 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
     const auto fail = [](DrawStatus status) { return GeometryResult{status, {}, {}}; };
     if (strict)
         return fail(DrawStatus::UnverifiedTopology);
-    if (!gs.max_vertices || gs.max_vertices > 256 || gs.output_corners < 1 ||
+    if (!gs.max_vertices || gs.max_vertices > 256 || gs.raster_stream > 3 ||
+        !gs.output_stream_mask || (gs.output_stream_mask & ~15u) ||
+        gs.output_corners < 1 ||
         gs.output_corners > 3 || !gs.input_corners ||
         gs.input_corners == 5 || gs.input_corners > Tessellation::ReplayPrimitive::MaxCorners ||
         gs.input_slot == gs.output_slot ||
@@ -5242,6 +5260,20 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                              std::popcount(gs.input_special_targets));
     const Word stride = 1 + 4 * (1 + std::popcount(gs.output_targets) +
                                  std::popcount(gs.output_special_targets));
+    const Word output_stream_count = std::popcount(gs.output_stream_mask);
+    const auto output_stream_index = [&](Word stream) -> std::optional<Word> {
+        if (stream >= 4 || !(gs.output_stream_mask & (1u << stream)))
+            return std::nullopt;
+        return static_cast<Word>(std::popcount(gs.output_stream_mask & ((1u << stream) - 1u)));
+    };
+    for (const auto& inst : gs.code) {
+        if (inst.op != Virtual::Op::GeometryEmit)
+            continue;
+        const Word stream = static_cast<Word>(
+            (inst.imm & Virtual::GeometryEmitStreamMask) >> Virtual::GeometryEmitStreamShift);
+        if (!output_stream_index(stream))
+            return fail(DrawStatus::UnsupportedStage);
+    }
     struct GeometryWorkgroup {
         std::size_t first;
         WorkgroupState state;
@@ -5272,12 +5304,14 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                    primitives[first + lanes].patch == primitives[first].patch)
                 ++lanes;
             // A batch cannot exceed the private-resource memory budget.
-            while (lanes > 1 && std::uint64_t{lanes} * gs.max_vertices * stride > 500000)
+            while (lanes > 1 && std::uint64_t{lanes} * output_stream_count *
+                                    gs.max_vertices * stride > 500000)
                 --lanes;
             const auto input_ring_words =
                 4 + std::uint64_t{lanes} * gs.input_corners * inputs;
             const auto output_ring_words =
-                5 + std::uint64_t{lanes} + std::uint64_t{lanes} * gs.max_vertices * stride;
+                6 + std::uint64_t{lanes} * output_stream_count +
+                std::uint64_t{lanes} * output_stream_count * gs.max_vertices * stride;
             const auto required = input_ring_words + output_ring_words;
             const auto words = required + gs.resources.storage.size();
             if (words > Gpu::MaxGraphicsSnapshotWords)
@@ -5421,13 +5455,16 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
                                 gs.input_slot,
                                 Virtual::ResourceKind::GeometryInput});
             const Word output_start = static_cast<Word>(storage.size());
-            const Word output_words = 5 + lanes + lanes * gs.max_vertices * stride;
+            const Word output_words = static_cast<Word>(
+                6 + std::uint64_t{lanes} * output_stream_count +
+                std::uint64_t{lanes} * output_stream_count * gs.max_vertices * stride);
             storage.resize(output_start + output_words);
             storage[output_start] = gs.max_vertices;
             storage[output_start + 1] = gs.output_targets;
             storage[output_start + 2] = gs.output_special_targets;
             storage[output_start + 3] = gs.output_special_components;
             storage[output_start + 4] = gs.output_layout.Encode();
+            storage[output_start + 5] = gs.output_stream_mask;
             bindings.push_back({{},
                                 output_start,
                                 output_words,
@@ -5502,15 +5539,26 @@ GeometryResult ExecuteGeometryStage(std::span<const VertexOutput> vertices,
             }
             const Word lanes = job.state.InvocationCount();
             const auto& stream = job.stream;
+            const auto selected_stream_index = output_stream_index(gs.raster_stream);
+            // A valid raster stream with no emit instructions produces no
+            // raster primitives, while the GS invocation and its other
+            // stream/resource side effects still complete.
+            if (!selected_stream_index)
+                continue;
             for (Word lane = 0; lane < lanes; ++lane) {
-                const Word count = stream[5 + lane];
+                const Word count = stream[6 + lane * output_stream_count +
+                                          *selected_stream_index];
                 if (count > gs.max_vertices || count > limits.vertices - result.vertices.size())
                     return fail(DrawStatus::CapacityExceeded);
                 Word length = 0;
                 std::array<Word, 3> pending{};
                 const auto& identity = primitives[job.first + lane].patch;
                 for (Word i = 0; i < count; ++i) {
-                    Word src = 5 + lanes + (lane * gs.max_vertices + i) * stride;
+                    Word src = static_cast<Word>(
+                        6 + std::uint64_t{lanes} * output_stream_count +
+                        (std::uint64_t{*selected_stream_index} * lanes + lane) *
+                            gs.max_vertices * stride +
+                        std::uint64_t{i} * stride);
                     bool cut = stream[src++] != 0;
                     if (stream[src - 1] > 1)
                         return fail(DrawStatus::ShaderFailed);

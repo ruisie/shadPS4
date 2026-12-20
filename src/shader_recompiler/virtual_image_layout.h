@@ -230,8 +230,11 @@ struct FlatImageSnapshot {
         const bool integer = number == 4u || number == 5u;
         if (integer || number == 7u) {
             if (data == 4u) return 4;
+            if (data == 8u && integer) return 4;
             if (data == 11u) return 8;
+            if (data == 13u) return 12;
             if (data == 14u) return 16;
+            if (data == 34u && number == 7u) return 4;
         }
         if (!integer && number != 0u)
             return 0;
@@ -240,8 +243,10 @@ struct FlatImageSnapshot {
         case 2u:
         case 3u: return 2;
         case 5u:
+        case 8u:
         case 9u:
         case 10u: return 4;
+        case 34u: return number == 7u ? 4u : 0u;
         case 12u: return 8;
         default: return 0;
         }
@@ -267,8 +272,10 @@ struct FlatImageSnapshot {
         switch (data) {
         case 2u: return 2;
         case 5u:
-        case 6u: return 4;
+        case 6u:
+        case 7u: return 4;
         case 12u: return 8;
+        case 13u: return 12;
         default: return 0;
         }
     }
@@ -287,7 +294,11 @@ struct FlatImageSnapshot {
         case 3u:
         case 5u:
         case 11u: return 2;
-        case 6u: return 3;
+        case 6u:
+        case 7u: return 3;
+        case 8u: return 4;
+        case 13u: return 3;
+        case 34u: return 3;
         case 9u:
         case 10u:
         case 12u:
@@ -330,7 +341,7 @@ struct FlatImageSnapshot {
             if (IdentityPhysicalSelection(descriptor[1], descriptor[3]))
                 descriptor[3] = (descriptor[3] & ~4095u) | 0xfacu;
             const U32 data = bytes == 1 ? 1u : bytes == 2 ? 2u : bytes == 4 ? 4u :
-                             bytes == 8 ? 11u : 14u;
+                             bytes == 8 ? 11u : bytes == 12 ? 13u : 14u;
             descriptor[1] = (descriptor[1] & ~(1023u << 20u)) |
                             (data << 20u) | (4u << 26u);
         }

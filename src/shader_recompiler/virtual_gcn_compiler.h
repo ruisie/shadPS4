@@ -1428,16 +1428,22 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
             if (!geometry_stream || *geometry_stream > ScalarRegisters - 4 || *geometry_stream % 4)
                 return bad();
             const Word msg = inst.control.sopp.simm;
+            const Word message = msg & 15u;
             const Word mode = (msg >> 4) & 3u;
+            const Word stream = (msg >> 8) & 3u;
             const bool halt = inst.opcode == Opcode::S_SENDMSGHALT;
-            if (msg & ~63u)
+            // SOPP sendmsg carries message, GS operation, reserved bits and
+            // the selected output stream in separate fields. Keep stream 1-3
+            // in the virtual operation instead of rejecting the upper bits.
+            if ((msg & ~Word{0x33fu}) || (msg & 0xc0u))
                 return bad();
-            if (msg == 3 || (msg == 2 && mode == 0)) {
+            if ((message == 3 && mode == 0) || (message == 2 && mode == 0)) {
                 op = halt ? Instruction{Op::SetHalt, 0, 0, 0, 1} : Instruction{Op::Nop};
             }
-            else if ((msg & 15u) == 2 && mode)
+            else if (message == 2 && mode)
                 op = {Op::GeometryEmit, 0, 0, *geometry_stream,
-                      mode | (halt ? GeometryEmitHalt : 0u)};
+                      mode | GeometryEmitStream(stream) |
+                          (halt ? GeometryEmitHalt : 0u)};
             else
                 return bad();
             break;

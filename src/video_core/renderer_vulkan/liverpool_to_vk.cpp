@@ -7,6 +7,7 @@
 #include "video_core/amdgpu/swizzle.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 
+#include <cmath>
 #include <magic_enum/magic_enum.hpp>
 
 #define INVALID_NUMBER_FORMAT_COMBO                                                                \
@@ -720,18 +721,30 @@ static constexpr std::array formats{
     // 5_6_5
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_6_5, AmdGpu::NumberFormat::Unorm,
                             vk::Format::eR5G6B5UnormPack16),
+    CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_6_5, AmdGpu::NumberFormat::Uint,
+                            vk::Format::eR5G6B5UnormPack16),
+    CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_6_5, AmdGpu::NumberFormat::Sint,
+                            vk::Format::eR5G6B5UnormPack16),
     // 1_5_5_5
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format1_5_5_5, AmdGpu::NumberFormat::Unorm,
                             vk::Format::eA1R5G5B5UnormPack16),
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format1_5_5_5, AmdGpu::NumberFormat::Uint,
                             vk::Format::eA1R5G5B5UnormPack16),
+    CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format1_5_5_5, AmdGpu::NumberFormat::Sint,
+                            vk::Format::eA1R5G5B5UnormPack16),
     // 5_5_5_1
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_5_5_1, AmdGpu::NumberFormat::Unorm,
+                            vk::Format::eR5G5B5A1UnormPack16),
+    CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_5_5_1, AmdGpu::NumberFormat::Uint,
+                            vk::Format::eR5G5B5A1UnormPack16),
+    CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format5_5_5_1, AmdGpu::NumberFormat::Sint,
                             vk::Format::eR5G5B5A1UnormPack16),
     // 4_4_4_4
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format4_4_4_4, AmdGpu::NumberFormat::Unorm,
                             vk::Format::eB4G4R4A4UnormPack16),
     CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format4_4_4_4, AmdGpu::NumberFormat::Uint,
+                            vk::Format::eB4G4R4A4UnormPack16),
+    CreateSurfaceFormatInfo(AmdGpu::DataFormat::Format4_4_4_4, AmdGpu::NumberFormat::Sint,
                             vk::Format::eB4G4R4A4UnormPack16),
     // 8_24
     // 24_8
@@ -971,18 +984,11 @@ vk::ClearValue ColorBufferClearValue(const AmdGpu::ColorBuffer& color_buffer) {
         color.float32[2] = NumberUtils::Uf11ToF32((c0 >> 21) & 0x7ff);
         break;
     case AmdGpu::DataFormat::Format5_9_9_9: {
-        int exponent;
-        union {
-            float f;
-            u32 u;
-        } scale;
-
-        exponent = (c0 >> 27) - 10;
-        scale.u = (exponent + 127) << 23;
-
-        color.float32[0] = (c0 & 0x1ff) * scale.f;
-        color.float32[1] = ((c0 >> 9) & 0x1ff) * scale.f;
-        color.float32[2] = ((c0 >> 18) & 0x1ff) * scale.f;
+        const int exponent = static_cast<int>(c0 >> 27) - 24;
+        const float scale = std::ldexp(1.0f, exponent);
+        color.float32[0] = static_cast<float>(c0 & 0x1ff) * scale;
+        color.float32[1] = static_cast<float>((c0 >> 9) & 0x1ff) * scale;
+        color.float32[2] = static_cast<float>((c0 >> 18) & 0x1ff) * scale;
         break;
     }
     case AmdGpu::DataFormat::Format10_10_10_2:

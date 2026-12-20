@@ -18,11 +18,18 @@ layout(push_constant) uniform Dispatch {
 } params;
 
 const uint CONFIG_WORDS = 137u, SAMPLE_WORDS = 36u, EVENT_WORDS = 49u, OUTPUT_WORDS = 36u;
-const uint ABI_VERSION = 7u, OUTPUT_TARGET_MASK_WORD = 28u;
+const uint ABI_VERSION = 12u, OUTPUT_TARGET_MASK_WORD = 28u;
 const uint SUCCESS = 0u, INVALID_STATE = 1u, INVALID_EXPORT = 2u;
 const uint UFLOAT_11_11_10 = 15u;
 const uint UNORM_565 = 16u, UNORM_5551 = 17u, UNORM_4444 = 18u;
 const uint UNORM_5551_ALPHA_LOW = 19u;
+const uint UINT_1010102 = 20u, SINT_1010102 = 21u;
+const uint E5B9G9R9 = 22u;
+const uint SNORM_1010102 = 23u;
+const uint UINT_5551 = 24u, UINT_4444 = 25u;
+const uint UINT_565 = 26u, SINT_565 = 27u;
+const uint SINT_5551 = 28u, SINT_4444 = 29u;
+const uint UINT_5551_ALPHA_LOW = 30u, SINT_5551_ALPHA_LOW = 31u;
 
 bool finite_value(float x) { return !isnan(x) && !isinf(x); }
 bool finite_color(vec4 x) { return !any(isnan(x)) && !any(isinf(x)); }
@@ -78,20 +85,35 @@ float decode_depth(uint format, uint z) {
 uint component_mask(uint format, uint c) {
     if (format == 3u || format == 13u || format == 14u) return 0xffffffffu;
     if (format == 4u || format == 5u || format == 8u || format == 11u || format == 12u) return 65535u;
-    if (format == 6u) return c == 3u ? 3u : 1023u;
+    if (format == 6u || format == UINT_1010102 || format == SINT_1010102 ||
+        format == SNORM_1010102)
+        return c == 3u ? 3u : 1023u;
     if (format == UFLOAT_11_11_10) return c < 2u ? 2047u : c == 2u ? 1023u : 0u;
-    if (format == UNORM_565) return c == 3u ? 0u : c == 1u ? 63u : 31u;
-    if (format == UNORM_5551 || format == UNORM_5551_ALPHA_LOW) return c == 3u ? 1u : 31u;
-    if (format == UNORM_4444) return 15u;
+    if (format == UNORM_565 || format == UINT_565 || format == SINT_565)
+        return c == 3u ? 0u : c == 1u ? 63u : 31u;
+    if (format == UNORM_5551 || format == UNORM_5551_ALPHA_LOW ||
+        format == UINT_5551 || format == SINT_5551 ||
+        format == UINT_5551_ALPHA_LOW || format == SINT_5551_ALPHA_LOW)
+        return c == 3u ? 1u : 31u;
+    if (format == UNORM_4444 || format == UINT_4444 || format == SINT_4444) return 15u;
     if (format == 1u || format == 2u || format == 7u || format == 9u || format == 10u) return 255u;
     return 0u;
 }
-bool integer_color(uint format) { return format >= 9u && format <= 14u; }
+bool integer_color(uint format) {
+    return (format >= 9u && format <= 14u) || format == UINT_1010102 ||
+           format == SINT_1010102 || format == UINT_5551 || format == UINT_4444 ||
+           format == UINT_565 || format == SINT_565 || format == SINT_5551 ||
+           format == SINT_4444 || format == UINT_5551_ALPHA_LOW ||
+           format == SINT_5551_ALPHA_LOW;
+}
 bool encode_integer_color(uint format, uint value, uint c, out uint result) {
     uint mask = component_mask(format, c);
     result = value & mask;
     if (mask == 0xffffffffu) return true;
-    if (format == 9u || format == 11u) return value == result;
+    if (format == 9u || format == 11u || format == UINT_1010102 ||
+        format == UINT_5551 || format == UINT_4444 || format == UINT_565 ||
+        format == UINT_5551_ALPHA_LOW)
+        return value == result;
     uint sign_bit = (mask + 1u) >> 1u;
     return ((result ^ sign_bit) - sign_bit) == value;
 }
@@ -135,10 +157,11 @@ float decode_color(uint format, uint bits, uint c) {
     if (format == 5u) return decode_half(bits);
     if (format == UFLOAT_11_11_10)
         return c == 3u ? 1.0 : decode_half(bits << (10u - ufloat_fraction_bits(c)));
+    if (format == E5B9G9R9) return c == 3u ? 1.0 : uintBitsToFloat(bits);
     if (format == UNORM_565 && c == 3u) return 1.0;
     uint mask = component_mask(format, c);
     if (mask == 0u) return 0.0;
-    if (format == 7u || format == 8u) {
+    if (format == 7u || format == 8u || format == SNORM_1010102) {
         uint sign_bit = (mask + 1u) >> 1u;
         int value = int(bits ^ sign_bit) - int(sign_bit);
         return max(-1.0, float(value) / float(sign_bit - 1u));
@@ -152,8 +175,9 @@ uint encode_color(uint format, float x, uint c) {
     if (format == 5u) return encode_half(x);
     if (format == UFLOAT_11_11_10)
         return c == 3u ? 0u : encode_ufloat(x, ufloat_fraction_bits(c));
+    if (format == E5B9G9R9) return c == 3u ? 0x3f800000u : floatBitsToUint(x);
     uint mask = component_mask(format, c);
-    if (format == 7u || format == 8u) {
+    if (format == 7u || format == 8u || format == SNORM_1010102) {
         precise float scaled = abs(clamp(x, -1.0, 1.0)) * float(mask >> 1u);
         int magnitude = int(floor(scaled + 0.5));
         return uint(x < 0.0 ? -magnitude : magnitude) & mask;
@@ -239,7 +263,7 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
     float z = flag(flags, 4u) ? uintBitsToFloat(data[at + 2u]) : original_depth;
     bool has_src1 = flag(flags, 7u);
     vec4 src1 = read_color(at + 5u);
-    if (!finite_value(z) || (has_src1 && !finite_color(src1))) return INVALID_EXPORT;
+    if (!finite_value(z)) return INVALID_EXPORT;
     uint state_flags = data[1u], format = data[0u];
     uint face = flag(flags, 1u) || !flag(state_flags, 4u) ? 5u : 13u;
     uint test_ref = flag(flags, 5u) ? data[at + 3u] : data[face + 4u];
@@ -271,10 +295,16 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
         if ((written & ~15u) != 0u) return INVALID_EXPORT;
         uint mask = written & data[target + 2u];
         uint color_format = data[target];
-        if (color_format > UNORM_5551_ALPHA_LOW ||
-            (color_format >= UNORM_565 && flag(data[target + 1u], 0u)) ||
-            (color_format == UNORM_565 && (data[target + 2u] & 8u) != 0u))
+        if (color_format > SINT_5551_ALPHA_LOW ||
+            ((color_format == UNORM_565 || color_format == UINT_565 ||
+              color_format == SINT_565) && (data[target + 2u] & 8u) != 0u))
             return INVALID_STATE;
+        if (color_format == E5B9G9R9 &&
+            (data[target + 2u] != 7u || flag(data[target + 1u], 0u) ||
+             flag(data[target + 1u], 3u) || data[target + 3u] != 0xccu))
+            return INVALID_STATE;
+        if (color_format == E5B9G9R9 && mask != 0u && mask != 7u)
+            return INVALID_EXPORT;
         if (color_format == UFLOAT_11_11_10 &&
             (((data[target + 2u] & 8u) != 0u) || flag(data[target + 1u], 3u)))
             return INVALID_STATE;
@@ -296,7 +326,10 @@ uint apply_event(uint at, inout uint depth, inout uint stencil,
         }
         vec4 src = read_color(export_at + 1u), dst;
         for (uint c = 0u; c < 4u; ++c) dst[c] = decode_color(color_format, colors[t][c], c);
-        if (!finite_color(src) || (flag(data[target + 1u], 0u) && !finite_color(dst)))
+        // Validate vectors globally only when blending consumes them. A
+        // disabled or masked component, including RGB9E5's absent alpha,
+        // is checked only if the selected output equation actually uses it.
+        if (flag(data[target + 1u], 0u) && (!finite_color(src) || !finite_color(dst)))
             return INVALID_EXPORT;
         for (uint c = 0u; c < 4u; ++c) {
             if ((mask & (1u << c)) == 0u) continue;

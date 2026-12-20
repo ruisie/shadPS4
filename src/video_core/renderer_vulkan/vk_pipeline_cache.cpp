@@ -544,6 +544,29 @@ bool PipelineCache::RefreshGraphicsKey(bool& requires_virtual_execution) {
         requires_virtual_execution = true;
         return false;
     }
+    // These guest packed integer formats share Vulkan's normalized 16-bit
+    // physical attachment formats. A native color export would normalize the
+    // fragment values and make integer range checks impossible, so force the
+    // draw through the raw-word virtual merger. That path has codecs for each
+    // admitted number format and rejects unsupported blends before writes.
+    for (u32 target = 0; target < AmdGpu::NUM_COLOR_BUFFERS; ++target) {
+        const auto& color = regs.color_buffers[target];
+        if (!color || !(regs.color_target_mask.GetMask(target) &
+                        regs.color_shader_mask.GetMask(target)))
+            continue;
+        const auto data_format = color.GetDataFmt();
+        const auto number_format = color.GetNumberFmt();
+        const bool packed_integer =
+            data_format == AmdGpu::DataFormat::Format5_6_5 ||
+            data_format == AmdGpu::DataFormat::Format1_5_5_5 ||
+            data_format == AmdGpu::DataFormat::Format5_5_5_1 ||
+            data_format == AmdGpu::DataFormat::Format4_4_4_4;
+        if (packed_integer && (number_format == AmdGpu::NumberFormat::Uint ||
+                              number_format == AmdGpu::NumberFormat::Sint)) {
+            requires_virtual_execution = true;
+            return false;
+        }
+    }
     if (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid()) {
         const auto unsupported_stencil_op = [](const AmdGpu::StencilFunc op) {
             switch (op) {
@@ -846,13 +869,25 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
     key.num_color_attachments = std::bit_width(key.mrt_mask);
 
+    const bool geometry_stage =
+        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::EsGs ||
+        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHsEsGs;
+    const bool geometry_streams_need_virtual = geometry_stage &&
+        (regs.vgt_strmout_config.rast_stream != 0 ||
+         regs.vgt_strmout_config.use_rast_stream_mask ||
+         regs.vgt_strmout_config.streamout_0_en ||
+         regs.vgt_strmout_config.streamout_1_en ||
+         regs.vgt_strmout_config.streamout_2_en ||
+         regs.vgt_strmout_config.streamout_3_en ||
+         regs.vgt_strmout_buffer_config.raw);
+
     switch (regs.stage_enable.raw) {
     case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
         if (!instance.IsGeometryStageSupported()) {
             requires_virtual_execution = true;
             return false;
         }
-        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+        if (regs.vgt_gs_mode.onchip || geometry_streams_need_virtual) {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             // The native Vulkan geometry path cannot preserve the guest
             // on-chip ring or stream-output side effects.  Do not report a
@@ -888,7 +923,7 @@ bool PipelineCache::RefreshGraphicsStages(bool& requires_virtual_execution) {
             requires_virtual_execution = true;
             return false;
         }
-        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+        if (regs.vgt_gs_mode.onchip || geometry_streams_need_virtual) {
             LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
             requires_virtual_execution = true;
             return false;

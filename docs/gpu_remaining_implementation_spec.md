@@ -137,7 +137,7 @@ shader が見る mip/slice は view 相対。snapshot と alias 照合には bac
 | CD と cube 微分 | `D` と `CD` を区別する情報を IR まで保つ。CD は物理 subgroup 無関係にゲスト quad 内で共有する LOD を計算する。座標・比較値は各レーンに残す。cube は face 変換、face 内の勾配、seam を独立処理する。 | quad 内の勾配が一致していても、LOD の計算、clamp 順と丸めまで同値な場合だけ native の明示勾配に下ろす。異なる勾配、helper 不在、face 変化、LOD が mip 境界をまたぐ入力で比較。CD の選択レーンと masked/helper の扱いはゲスト観測で確定。 |
 | Gather4 の派生形 | gather を filter 済み sample と分け、選んだ mip の四 texel をゲストの並び順で返す。bias/clamp/LOD の合成、offset の適用点、compare の順を VADDR から SPIR-V まで追跡する。 | native は SPIR-V image operand と対象能力で完全に表せる組み合わせのみ。変換・比較・dmask の意味が一致する場合は virtual tap で実装。異色 2×2、異色 mip、負 offset、compare 境界と不許可 operand を検査。 |
 | Sampler と view | fixed/custom/half border、compare、min/max reduction、integer/depth を sampler/format 別に切る。partial view は mip と array layer を独立制限。cube/volume/array の座標次元を区別する。 | 変換・swizzle・比較・interpolation の適用順を format ごとに定める。異色 border、端の両側、view 外 tap、cube seam、min/mag 切替を調べる。未確認の half/cube 組み合わせは拒否。 |
-| Storage image | typed store/atomic は dmask、width、packing、戻り値、format reinterpretation を分ける。raw snapshot は同じ bit field を選ぶ binding にのみ公開し、formatted snapshot に必要な decode を明示する。data format 14 の四つの32-bit component view は数値形式0/1の coherent codec を追加済み。typed store は leading dmask 1/3/7/15 を処理し、選択外の既存 component を保持する候補を追加済み。 | Sparse dmask、R32 以外の atomic、alias projection、cross-wave atomic を広げるには source component と field の同一性、順序を証明する。型付き readback と guest byte readback の両方を比較する。 |
+| Storage image | typed store/atomic は dmask、width、packing、戻り値、format reinterpretation を分ける。raw snapshot は同じ bit field を選ぶ binding にのみ公開し、formatted snapshot に必要な decode を明示する。data format 14 の四つの32-bit component view は数値形式0/1の coherent codec を追加済み。typed store は leading dmask 1/3/7/15 のみを処理し、選択外の既存 component を保持する。 | Sparse dmask、R32 以外の atomic、alias projection、cross-wave atomic を広げるには source component と field の同一性、順序を証明する。型付き readback と guest byte readback の両方を比較する。 |
 
 ## 5. テッセレーション、Geometry、Graphics I/O
 
@@ -173,6 +173,58 @@ shader が見る mip/slice は view 相対。snapshot と alias 照合には bac
   base slice を足すアドレス計算、物理 alias、commit、FS の layer 観測まで接続して
   許可する。point size と viewport は既存の範囲を維持し、mixed、missing、負相当、
   上限、不一致の depth slice と複数 MRT を試験する。
+  FS `PackedAncillary` は bits 8..11 を sample ID、bits 16..26 を view-relative Layer
+  として生成し、primitive layer と sample-group の先頭 sample から埋める。1 sample
+  は ID 0。multisample pixel-rate は一意な sample ID を再現できないため拒否し、
+  sample-rate は group の first sample を使う。Layer が 11 bit を越す場合も拒否する。
+- **96-bit image codec.** sampled image と storage image の `Format32_32_32` は物理 texel を3個の little-endian dword
+  として保持する。UINT/SINT は成分値をそのまま格納し、FLOAT は conversion せず
+  IEEE-754 binary32 の各 bit を格納する。coherent cache identity は96-bit compatible
+  な `R32G32B32_UINT` を代表 view にし、FLOAT/SINT/UINT view 間の alias は同じ12-byte
+  texel footprint のときだけ共有する。3成分目以後の alpha は guest selector の規則に
+  従う。host の storage-image 96-bit 対応がない場合は既存 capability gate で拒否する。
+- **E5B9G9R9 storage image.** `Format5_9_9_9`/FLOAT はゲストの data-format capability が
+  image read のみを許す。CPU/Vulkan の snapshot codec は1 texel 1 dwordを保持し、RGBを
+  共有指数からbinary32へ展開する。typed `IMAGE_STORE` は全成分を指定しても拒否する。
+  readable snapshot は元dwordを4成分目のmetadataに保持し、E5 view自身からの書き戻しは
+  RGBがそのdwordのdecode値とbit一致する場合だけ許す。別の書き込み可能な4-byte viewからの
+  alias projectionはraw dwordを移送し、E5 RGBをその値から再decodeする。E5 typed storeでの
+  新しい指数選択・再packはしない。packed loadと同形式aliasは元dwordを維持し、未対応の
+  異形式projectionは拒否する。
+- **Format10_10_10_2 storage image.** ゲストの低位から `2/10/10/10` bit を持つ4-byte
+  texelは、Vulkan の remapped A2B10G10R10 component order で直接解釈しない。raw R32_UINT
+  snapshotを使い、typed load/storeはfield幅・offsetをゲスト順でdecodeし、dmaskで選択された
+  fieldだけを保持更新する。UNORM/SNORM/UINT/SINTを許可し、noncanonical SNORMのreadbackや
+  値域外integerは拒否する。same-byte alias projectionは元の4-byte wordを維持する。
+- **Format11_11_10 storage image.** Guest order is 10/11/11 bits in one dword while the
+  compatible Vulkan `B10G11R11` cache view is defined as 11/11/10. Keep the original dword in
+  the snapshot and decode/encode with the guest field widths (10, 11, 11); permit only FLOAT,
+  the exact remapped host format, and a three-component identity descriptor. Component-mask
+  writes preserve untouched fields. Sampling continues through the existing host-channel
+  remap; unsupported storage views or format/number combinations reject before replay.
+- **A2B10G10R10 integer render target.** UINT/SINT target は raw dword 内の R/G/B/A
+  field を 10/10/10/2 bit で保持する。各 export component の範囲を符号付き・符号なし
+  とも merger 入力前に検査し、整数 target の blending は拒否する。単一 sample は既存
+  packed codec、multisample は R32_UINT view で raw dword を移送する。
+- **A2B10G10R10 SNORM render target.** four-channel packed dword の各 signed field を
+  10/10/10/2 bit として decode/blend/encode する。最小負値の冗長表現は −1 に decode し、
+  新しい −1 は最小負値+1 の canonical 表現を使う。正規化境界への丸めは component ごとに
+  行い、multisample は既存 R32_UINT raw transfer を使う。
+- **E5B9G9R9 shared-exponent render target.** 物理 texel は little-endian 1 dword、論理 RGB
+  は `mantissa[c] * 2^(exponent-24)` で merger の binary32 raw slot に展開する。alpha slot
+  は opaque で、読込時の packed dword を保持して未変更 texel の再書込を byte-exact にする。
+  単一 sample は RGB 全 channel、ROP COPY、blend/logic 無効の draw を受理する。イベント中の
+  部分 channel write、負値、非有限値は拒否する。MSAA は物理 image が compatible な R32_UINT
+  storage view と multisample storage usage を満たす場合だけ raw dword transfer で扱う。
+  条件を満たさなければ拒否する。書込時は共有 exponent を選び、各
+  mantissa を round-to-nearest-even で量子化して再 pack する。clear value も同じ exponent
+  規則で展開する。
+- **Packed 16-bit attachment blend と integer export.** RGB565/RGB5551/RGBA5551/RGBA4444 の
+  UNORM blend は decode → guest blend equation → write mask → per-field quantize の順で CPU/Vulkan
+  merger が実行する。logic op は raw field に作用する。RGB565 UINT/SINT、1:5:5:5 UINT/SINT、
+  4:4:4:4 UINT/SINT、および RGBA5551 の UINT/SINT は同じ16-bit backing wordを整数fieldとして扱い、各field幅を越すexport、blend、非対応の
+  guest number format は draw admission で拒否する。GPU ABI の format ID と version は CPU の
+  enum と同時に更新する。
 - **Primitive と clip。** 元 primitive/order/flat 値を保持し、clip/cull distance、
   固定 user clip plane、clip 空間から viewport/window/scissor への変換を段階分けする。
   clip による新頂点に interpolation の基底を伝搬し、元の provoking vertex は

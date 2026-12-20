@@ -366,27 +366,48 @@ point comparisons first while linear PCF precision and depth-format conversions 
 
 #### Color logic operations
 
-The single-sample virtual graphics adapter admits the two-input ROP3 truth tables on RGBA8
-UNORM targets with blending and the ROP disable bit clear. Their low and high nibbles match
+The virtual graphics adapter admits the two-input ROP3 truth tables on RGBA8 UNORM and the
+packed UNORM16 targets, plus RGBA16 UNORM and RGB10A2 UNORM. Their low and high nibbles match
 because each output bit depends only on the source and destination. The ordered merger encodes
-the shader color, applies the operation to the stored destination bits, and honors the component
-write mask. Copy continues to use the existing blend and format rules. Brush-dependent tables,
-other formats, and simultaneous logic and blending use the existing native draw path.
+the shader color, applies the operation to the stored destination fields, and honors the component
+write mask. Packed UNORM16 targets also blend after field decode and before re-quantization.
+Brush-dependent tables and simultaneous logic and blending continue to use the existing native
+draw path.
 
 #### Additional color formats and dual source
 
 The resident, uncompressed single-sample attachment adapter also admits RGBA8 SNORM,
 RGBA16 UNORM/SNORM/FLOAT, A2B10G10R10 UNORM, and three-component R8/R16/R32 color formats
-with UNORM, SNORM, sRGB, integer or floating-point channels where Vulkan exposes them. These
-three-component formats are single-sample only; the current multisample transfer uses incompatible
-single-channel storage views. The private merger stores raw components
+with UNORM, SNORM, sRGB, integer or floating-point channels where Vulkan exposes them. Unpacked
+three-component formats remain single-sample only. Packed 32-bit RGB formats may use an R32_UINT
+multisample view only when both Vulkan compatibility directions, storage-image support, and the
+backing image usage permit it; otherwise renderer admission rejects the draw. The private merger stores raw components
 in U32 slots; 16-bit attachments transfer four U16 values, and packed 10:10:10:2 splits
 and reassembles the original bit fields without overwriting unwritten components. The CPU
 and Vulkan merger use the same per-component masks, UNORM/SNORM quantization and explicit
 integer binary16 round-to-nearest-even conversion (including subnormals, signed zero and
-overflow). SNORM's redundant most-negative encoding decodes as -1; a newly written -1
+overflow). RGB565, RGB5551, RGBA5551 and RGBA4444 blend in their normalized component domain;
+their destination fields are decoded before blending and quantized back once per sample. UINT
+variants of RGB5551, RGBA5551 and RGBA4444 instead keep raw integer fields, reject blending and accept
+only values representable in each 5/1-bit or 4-bit field. SNORM's redundant most-negative encoding decodes as -1; a newly written -1
 uses the canonical negative maximum. The exact Liverpool rounding, exceptional floating
 values and blend precision require guest evidence. Multisample color remains RGBA8 UNORM.
+
+E5B9G9R9 is admitted separately for full-RGB COPY only. Its three channels are
+expanded with the same `mantissa * 2^(shared_exponent-24)` rule as the sampled-image codec;
+an opaque alpha and the original packed word occupy the private fourth slot. The transfer codec
+keeps the original word when RGB is unchanged. Changed RGB is clamped to the nonnegative finite
+format range, quantized with round-to-nearest-even and packed once at commit. Blending, logic,
+partial RGB writes are rejected. Multisample transfer uses a raw R32_UINT view only when the
+backing image permits it and both Vulkan format-compatibility directions hold; otherwise the
+renderer rejects the draw. Clear-color expansion uses the same shared-exponent bias. This adds an
+inferred output profile; no GPU or game comparison was run.
+
+A2B10G10R10 SNORM uses the packed Vulkan component layout R/G/B/A = 10/10/10/2 bits. Each
+field is sign-extended independently before blend and re-encoded with signed-normalized clamp.
+The redundant most-negative code reads as -1; writes use the canonical negative maximum. This
+format can blend in the signed-normalized domain; logic uses only the existing ROP COPY profile.
+Multisample transport uses the same raw R32_UINT dword path as the UINT/SINT variants.
 
 The two-input ROP3 profile also accepts RGBA16 UNORM and RGB10A2 UNORM, masking each
 result to the stored component width. Other logic-format combinations remain excluded.

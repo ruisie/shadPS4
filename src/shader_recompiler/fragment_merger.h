@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Shader::Fragment {
@@ -151,7 +152,9 @@ enum class ShaderDepthRelation : std::uint8_t {
 enum class ColorFormat : std::uint8_t {
     None, Unorm8, Srgb8, Float32, Unorm16, Float16, Unorm1010102, Snorm8, Snorm16,
     Uint8, Sint8, Uint16, Sint16, Uint32, Sint32, Ufloat111110, Unorm565, Unorm5551,
-    Unorm4444, Unorm5551AlphaLow,
+    Unorm4444, Unorm5551AlphaLow, Uint1010102, Sint1010102, E5B9G9R9, Snorm1010102,
+    Uint5551, Uint4444, Uint565, Sint565, Sint5551, Sint4444,
+    Uint5551AlphaLow, Sint5551AlphaLow,
 };
 
 constexpr bool PackedUnorm16Color(ColorFormat f) {
@@ -160,10 +163,18 @@ constexpr bool PackedUnorm16Color(ColorFormat f) {
 }
 
 constexpr bool IntegerColor(ColorFormat f) {
-    return f >= ColorFormat::Uint8 && f <= ColorFormat::Sint32;
+    return (f >= ColorFormat::Uint8 && f <= ColorFormat::Sint32) ||
+           f == ColorFormat::Uint1010102 || f == ColorFormat::Sint1010102 ||
+           f == ColorFormat::Uint5551 || f == ColorFormat::Uint4444 ||
+           f == ColorFormat::Uint565 || f == ColorFormat::Sint565 ||
+           f == ColorFormat::Sint5551 || f == ColorFormat::Sint4444 ||
+           f == ColorFormat::Uint5551AlphaLow || f == ColorFormat::Sint5551AlphaLow;
 }
 constexpr bool SignedColor(ColorFormat f) {
-    return f == ColorFormat::Sint8 || f == ColorFormat::Sint16 || f == ColorFormat::Sint32;
+    return f == ColorFormat::Sint8 || f == ColorFormat::Sint16 || f == ColorFormat::Sint32 ||
+           f == ColorFormat::Sint1010102 || f == ColorFormat::Sint565 ||
+           f == ColorFormat::Sint5551 || f == ColorFormat::Sint4444 ||
+           f == ColorFormat::Sint5551AlphaLow;
 }
 
 constexpr Raw ColorComponentMask(ColorFormat f, unsigned c) {
@@ -179,21 +190,75 @@ constexpr Raw ColorComponentMask(ColorFormat f, unsigned c) {
     case ColorFormat::Snorm16:
     case ColorFormat::Uint16:
     case ColorFormat::Sint16: return 65535;
-    case ColorFormat::Unorm1010102: return c == 3 ? 3u : 1023u;
+    case ColorFormat::Unorm1010102:
+    case ColorFormat::Uint1010102:
+    case ColorFormat::Sint1010102:
+    case ColorFormat::Snorm1010102: return c == 3 ? 3u : 1023u;
     case ColorFormat::Ufloat111110: return c < 2 ? 2047u : c == 2 ? 1023u : 0u;
     case ColorFormat::Unorm565: return c == 3 ? 0u : c == 1 ? 63u : 31u;
+    case ColorFormat::Uint565:
+    case ColorFormat::Sint565: return c == 3 ? 0u : c == 1 ? 63u : 31u;
     case ColorFormat::Unorm5551:
-    case ColorFormat::Unorm5551AlphaLow: return c == 3 ? 1u : 31u;
-    case ColorFormat::Unorm4444: return 15u;
+    case ColorFormat::Unorm5551AlphaLow:
+    case ColorFormat::Uint5551:
+    case ColorFormat::Uint5551AlphaLow: return c == 3 ? 1u : 31u;
+    case ColorFormat::Sint5551: return c == 3 ? 1u : 31u;
+    case ColorFormat::Sint5551AlphaLow: return c == 3 ? 1u : 31u;
+    case ColorFormat::Unorm4444:
+    case ColorFormat::Uint4444:
+    case ColorFormat::Sint4444: return 15u;
     case ColorFormat::Float32:
     case ColorFormat::Uint32:
     case ColorFormat::Sint32: return 0xffffffffu;
+    case ColorFormat::E5B9G9R9: return c < 3 ? 0xffffffffu : 0u;
     }
     return 0;
 }
 
 constexpr bool ValidColorFormat(ColorFormat f) {
-    return static_cast<unsigned>(f) <= static_cast<unsigned>(ColorFormat::Unorm5551AlphaLow);
+    return static_cast<unsigned>(f) <= static_cast<unsigned>(ColorFormat::Sint5551AlphaLow);
+}
+
+// E5B9G9R9 stores three unsigned 9-bit mantissas under one 5-bit exponent.
+// The canonical merger representation is three exact binary32 values plus
+// the original packed dword in channel 3. Keeping that dword lets a read and
+// an unchanged write preserve non-canonical encodings byte for byte.
+inline float DecodeE5B9G9R9(Raw packed, unsigned channel) {
+    if (channel >= 3)
+        return 1.f;
+    const Raw mantissa = (packed >> (channel * 9u)) & 0x1ffu;
+    const Raw exponent = packed >> 27u;
+    return std::ldexp(static_cast<float>(mantissa), static_cast<int>(exponent) - 24);
+}
+
+inline Raw EncodeE5B9G9R9(const std::array<float, 3>& value) {
+    const float maximum = std::max({value[0], value[1], value[2]});
+    if (!(maximum > 0.f))
+        return 0;
+    const int exponent = std::clamp(std::ilogb(maximum) + 16, 0, 31);
+    const auto round_even = [](double x) -> Raw {
+        const double lower = std::floor(x);
+        const double fraction = x - lower;
+        const auto integer = static_cast<Raw>(lower);
+        return integer + Raw(fraction > 0.5 || (fraction == 0.5 && (integer & 1u)));
+    };
+    auto pack_at = [&](int shared_exponent) {
+        const int scale_exponent = shared_exponent - 24;
+        Raw packed = Raw(shared_exponent) << 27u;
+        bool overflow = false;
+        for (unsigned c = 0; c < 3; ++c) {
+            const double clamped = std::clamp(static_cast<double>(value[c]), 0.0, 65408.0);
+            const double scaled = std::ldexp(clamped, -scale_exponent);
+            const Raw mantissa = round_even(scaled);
+            overflow |= mantissa >= 512u;
+            packed |= std::min(mantissa, 511u) << (c * 9u);
+        }
+        return std::pair{packed, overflow};
+    };
+    auto [packed, overflow] = pack_at(exponent);
+    if (overflow && exponent < 31)
+        packed = pack_at(exponent + 1).first;
+    return packed;
 }
 
 // Integer binary32 -> binary16, round-to-nearest-even, with defined
@@ -296,9 +361,14 @@ struct ColorTarget {
 
 constexpr bool SupportsGuestColorLogic(Raw rop3, ColorFormat format, bool blend,
                                        bool rop3_disabled) {
-    return rop3 == 0xccu || ((format == ColorFormat::Unorm8 || format == ColorFormat::Unorm16 ||
-                              format == ColorFormat::Unorm1010102 || IntegerColor(format)) && !blend && !rop3_disabled &&
-                             rop3 <= 0xffu && (rop3 >> 4) == (rop3 & 15u));
+    const bool supported = format == ColorFormat::Unorm8 || format == ColorFormat::Unorm16 ||
+                           format == ColorFormat::Srgb8 || format == ColorFormat::Snorm8 ||
+                           format == ColorFormat::Snorm16 ||
+                           format == ColorFormat::Unorm1010102 ||
+                           format == ColorFormat::Snorm1010102 ||
+                           PackedUnorm16Color(format) || IntegerColor(format);
+    return rop3 == 0xccu || (supported && !blend && !rop3_disabled && rop3 <= 0xffu &&
+                             (rop3 >> 4) == (rop3 & 15u));
 }
 
 // Liverpool CB_BLEND_CONTROL factors are sparse, unlike the portable enum.
@@ -539,8 +609,10 @@ inline bool ValidState(const MergerState& s) {
         if (!ValidColorFormat(t.format) ||
             (t.write_mask & ~15u) || !ValidEquation(t.rgb) || !ValidEquation(t.alpha) ||
             (t.format == ColorFormat::Ufloat111110 && ((t.write_mask & 8u) || t.logic)) ||
-            (t.format == ColorFormat::Unorm565 && (t.write_mask & 8u)) ||
-            (PackedUnorm16Color(t.format) && t.blend) ||
+            ((t.format == ColorFormat::Unorm565 || t.format == ColorFormat::Uint565 ||
+              t.format == ColorFormat::Sint565) && (t.write_mask & 8u)) ||
+            (t.format == ColorFormat::E5B9G9R9 &&
+             (t.write_mask != 7u || t.blend || t.logic || t.rop3 != 0xccu)) ||
             (t.blend && (t.logic || IntegerColor(t.format)))) {
             return false;
         }
@@ -586,7 +658,8 @@ inline bool ValidSample(const MergerState& s, const SampleState& sample) {
         const auto f = s.targets[t].format;
         if (f != ColorFormat::None) {
             for (unsigned c = 0; c < 4; ++c)
-                if (sample.colors[t][c] > ColorComponentMask(f, c))
+                if (ColorComponentMask(f, c) &&
+                    sample.colors[t][c] > ColorComponentMask(f, c))
                     return false;
         }
     }
@@ -685,12 +758,15 @@ inline float DecodeColor(ColorFormat f, Raw v, unsigned c) {
         return DecodeHalf(v);
     if (f == ColorFormat::Ufloat111110)
         return c == 3 ? 1.f : DecodeHalf(v << (10u - UfloatFractionBits(c)));
+    if (f == ColorFormat::E5B9G9R9)
+        return c == 3 ? 1.f : std::bit_cast<float>(v);
     if (f == ColorFormat::Unorm565 && c == 3)
         return 1.f;
     const Raw mask = ColorComponentMask(f, c);
     if (!mask)
         return 0.f;
-    if (f == ColorFormat::Snorm8 || f == ColorFormat::Snorm16) {
+    if (f == ColorFormat::Snorm8 || f == ColorFormat::Snorm16 ||
+        f == ColorFormat::Snorm1010102) {
         const auto sign = (mask + 1u) >> 1;
         const auto signed_value = static_cast<std::int32_t>(v ^ sign) - static_cast<std::int32_t>(sign);
         return std::max(-1.f, static_cast<float>(signed_value) / float(sign - 1u));
@@ -708,8 +784,11 @@ inline Raw EncodeColor(ColorFormat f, float x, unsigned c) {
         return EncodeHalf(x);
     if (f == ColorFormat::Ufloat111110)
         return c == 3 ? 0u : EncodeUfloat(x, UfloatFractionBits(c));
+    if (f == ColorFormat::E5B9G9R9)
+        return c == 3 ? 0x3f800000u : std::bit_cast<Raw>(x);
     const Raw mask = ColorComponentMask(f, c);
-    if (f == ColorFormat::Snorm8 || f == ColorFormat::Snorm16) {
+    if (f == ColorFormat::Snorm8 || f == ColorFormat::Snorm16 ||
+        f == ColorFormat::Snorm1010102) {
         const float magnitude = std::floor(std::abs(std::clamp(x, -1.f, 1.f)) *
                                            float(mask >> 1) + 0.5f);
         const auto signed_value = static_cast<std::int32_t>(std::signbit(x) ? -magnitude : magnitude);
@@ -743,12 +822,25 @@ struct ColorAttachmentLayout {
             if (channels != 3)
                 return std::nullopt;
             bytes = 4;
-        } else if (format == ColorFormat::Unorm1010102) {
+        } else if (format == ColorFormat::E5B9G9R9) {
+            if (channels != 3)
+                return std::nullopt;
+            bytes = 4;
+        } else if (format == ColorFormat::Unorm1010102 ||
+                   format == ColorFormat::Uint1010102 || format == ColorFormat::Sint1010102 ||
+                   format == ColorFormat::Snorm1010102) {
             if (channels != 4)
                 return std::nullopt;
             bytes = 4;
-        } else if (PackedUnorm16Color(format)) {
-            if (channels != (format == ColorFormat::Unorm565 ? 3u : 4u))
+        } else if (PackedUnorm16Color(format) || format == ColorFormat::Uint5551 ||
+                   format == ColorFormat::Uint4444 || format == ColorFormat::Sint5551 ||
+                   format == ColorFormat::Sint4444 || format == ColorFormat::Uint565 ||
+                   format == ColorFormat::Sint565 ||
+                   format == ColorFormat::Uint5551AlphaLow ||
+                   format == ColorFormat::Sint5551AlphaLow) {
+            if (channels != (format == ColorFormat::Unorm565 ||
+                             format == ColorFormat::Uint565 ||
+                             format == ColorFormat::Sint565 ? 3u : 4u))
                 return std::nullopt;
             bytes = 2;
         } else {
@@ -769,7 +861,10 @@ struct ColorAttachmentLayout {
     }
 
     constexpr Raw FieldWidth(Raw channel) const {
-        if (format == ColorFormat::Unorm1010102)
+        if (format == ColorFormat::E5B9G9R9)
+            return channel < 3 ? 32u : 0u;
+        if (format == ColorFormat::Unorm1010102 || format == ColorFormat::Uint1010102 ||
+            format == ColorFormat::Sint1010102 || format == ColorFormat::Snorm1010102)
             return channel == 3 ? 2u : 10u;
         if (format == ColorFormat::Ufloat111110)
             return channel == 3 ? 0u : UfloatFractionBits(channel) + 5u;
@@ -777,17 +872,32 @@ struct ColorAttachmentLayout {
     }
 
     constexpr Raw FieldOffset(Raw channel) const {
-        if (format == ColorFormat::Unorm1010102)
+        if (format == ColorFormat::Unorm1010102 || format == ColorFormat::Uint1010102 ||
+            format == ColorFormat::Sint1010102 || format == ColorFormat::Snorm1010102)
             return channel * 10;
         if (format == ColorFormat::Ufloat111110)
             return channel * 11;
-        if (format == ColorFormat::Unorm565)
+        if (format == ColorFormat::E5B9G9R9)
+            return 0;
+        if (format == ColorFormat::Unorm565 || format == ColorFormat::Uint565 ||
+            format == ColorFormat::Sint565)
             return std::array{11u, 5u, 0u}[channel];
         if (format == ColorFormat::Unorm5551)
             return std::array{10u, 5u, 0u, 15u}[channel];
+        if (format == ColorFormat::Uint5551)
+            return std::array{10u, 5u, 0u, 15u}[channel];
+        if (format == ColorFormat::Sint5551)
+            return std::array{10u, 5u, 0u, 15u}[channel];
+        if (format == ColorFormat::Uint5551AlphaLow ||
+            format == ColorFormat::Sint5551AlphaLow)
+            return std::array{11u, 6u, 1u, 0u}[channel];
         if (format == ColorFormat::Unorm5551AlphaLow)
             return std::array{11u, 6u, 1u, 0u}[channel];
         if (format == ColorFormat::Unorm4444)
+            return std::array{4u, 8u, 12u, 0u}[channel];
+        if (format == ColorFormat::Uint4444)
+            return std::array{4u, 8u, 12u, 0u}[channel];
+        if (format == ColorFormat::Sint4444)
             return std::array{4u, 8u, 12u, 0u}[channel];
         return channel * FieldWidth(0);
     }
@@ -820,6 +930,7 @@ struct ColorAttachmentLayout {
         case ColorFormat::Snorm16: return 0x7fffu;
         case ColorFormat::Ufloat111110:
         case ColorFormat::Unorm565: return 1u;
+        case ColorFormat::E5B9G9R9: return 0x3f800000u;
         default: return ColorComponentMask(format, 3);
         }
     }
@@ -827,6 +938,12 @@ struct ColorAttachmentLayout {
     constexpr std::optional<RawColor> Decode(std::span<const std::uint8_t> source) const {
         if (!Valid() || source.size() != bytes_per_pixel)
             return std::nullopt;
+        if (format == ColorFormat::E5B9G9R9) {
+            const Raw packed = ReadField(source, 0, 32);
+            return RawColor{std::bit_cast<Raw>(DecodeE5B9G9R9(packed, 0)),
+                            std::bit_cast<Raw>(DecodeE5B9G9R9(packed, 1)),
+                            std::bit_cast<Raw>(DecodeE5B9G9R9(packed, 2)), packed};
+        }
         RawColor raw{0, 0, 0, DefaultAlpha()};
         for (Raw c = 0; c < channels; ++c)
             raw[c] = ReadField(source, FieldOffset(c), FieldWidth(c));
@@ -836,6 +953,21 @@ struct ColorAttachmentLayout {
     constexpr bool Encode(const RawColor& raw, std::span<std::uint8_t> destination) const {
         if (!Valid() || destination.size() != bytes_per_pixel)
             return false;
+        if (format == ColorFormat::E5B9G9R9) {
+            const std::array<float, 3> value{std::bit_cast<float>(raw[0]),
+                                             std::bit_cast<float>(raw[1]),
+                                             std::bit_cast<float>(raw[2])};
+            if (!std::ranges::all_of(value, [](float x) { return std::isfinite(x) && x >= 0.f; }))
+                return false;
+            bool unchanged = true;
+            for (unsigned c = 0; c < 3; ++c) {
+                unchanged &= std::bit_cast<Raw>(value[c]) ==
+                             std::bit_cast<Raw>(DecodeE5B9G9R9(raw[3], c));
+            }
+            const Raw packed = unchanged ? raw[3] : EncodeE5B9G9R9(value);
+            WriteField(destination, 0, 32, packed);
+            return true;
+        }
         for (Raw c = 0; c < channels; ++c)
             if (raw[c] > ColorComponentMask(format, c))
                 return false;
@@ -1032,10 +1164,6 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
         return {MergeStatus::InvalidExport};
     if (shader.depth && !std::isfinite(*shader.depth))
         return {MergeStatus::InvalidExport};
-    if (shader.source1 &&
-        !std::ranges::all_of(*shader.source1, [](float x) { return std::isfinite(x); })) {
-        return {MergeStatus::InvalidExport};
-    }
     // Transactional per-sample late update; an unsupported color export
     // cannot partially change depth/stencil or some MRTs.
     SampleState next = sample;
@@ -1048,6 +1176,8 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
         if (shader.written[t] & ~15u)
             return {MergeStatus::InvalidExport};
         const Raw mask = shader.written[t] & target.write_mask;
+        if (target.format == ColorFormat::E5B9G9R9 && mask && mask != 7u)
+            return {MergeStatus::InvalidExport};
         if (target.format == ColorFormat::None || !mask || !outcome.color_allowed)
             continue;
         if (IntegerColor(target.format)) {
@@ -1071,8 +1201,12 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
         for (unsigned c = 0; c < 4; ++c) {
             dst[c] = DecodeColor(target.format, sample.colors[t][c], c);
         }
-        if (!std::ranges::all_of(src, [](float x) { return std::isfinite(x); }) ||
-            (target.blend && !std::ranges::all_of(dst, [](float x) { return std::isfinite(x); }))) {
+        // Only blending consumes the whole source/destination vectors here.
+        // A masked component (or the absent alpha of RGB9E5) must not make
+        // an otherwise defined write fail just because its raw export is NaN.
+        if (target.blend &&
+            (!std::ranges::all_of(src, [](float x) { return std::isfinite(x); }) ||
+             !std::ranges::all_of(dst, [](float x) { return std::isfinite(x); }))) {
             return {MergeStatus::InvalidExport};
         }
         for (unsigned c = 0; c < 4; ++c) {
@@ -1080,6 +1214,8 @@ inline MergeResult Finish(const MergerState& s, const SampleInput& input,
                 continue;
             const auto value = Blend(target, src, dst, s.blend_constant, shader.source1, c);
             if (!value || !std::isfinite(*value))
+                return {MergeStatus::InvalidExport};
+            if (target.format == ColorFormat::E5B9G9R9 && c < 3 && *value < 0.f)
                 return {MergeStatus::InvalidExport};
             Raw raw = EncodeColor(target.format, *value, c);
             if (target.format == ColorFormat::Ufloat111110 &&
