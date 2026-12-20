@@ -734,6 +734,8 @@ constexpr bool ValidModifiers(Function f, Word modifiers) {
     return true;
 }
 constexpr bool ValidOperands(Function f, Word a, Word b, Word mode) {
+    if (f <= Function::Mul)
+        return true;
     if (IsNormalizedPack(f)) return !IsNan(a) && !IsNan(b);
     if (ExtendedApproximation(f)) return ExtendedApproximationAdmissible(f, a, mode);
     if (Approximation(f)) return ApproximationAdmissible(f, a, mode);
@@ -824,6 +826,28 @@ constexpr Word EvaluateTernary(Ternary f, Word a, Word b, Word c, Word mode) {
 }
 
 constexpr Word Evaluate(Function f, Word a, Word b, Word mode) {
+    if (f <= Function::Mul) {
+        a = FlushInput(a, mode);
+        b = FlushInput(b, mode);
+        if (IsSignalingNan(a)) return QuietNan(a);
+        if (IsSignalingNan(b)) return QuietNan(b);
+        if (IsNan(a)) return QuietNan(a);
+        if (IsNan(b)) return QuietNan(b);
+        if (f == Function::Mul) {
+            const Word a_abs = a & ~Sign, b_abs = b & ~Sign;
+            if ((a_abs == Infinity && b_abs == 0) || (b_abs == Infinity && a_abs == 0))
+                return 0x7fc00000u;
+            if (a_abs == Infinity || b_abs == Infinity)
+                return ((a ^ b) & Sign) | Infinity;
+            return Mul(a, b, mode);
+        }
+        if (f == Function::Sub)
+            b ^= Sign;
+        const Word a_abs = a & ~Sign, b_abs = b & ~Sign;
+        if (a_abs == Infinity && b_abs == Infinity && ((a ^ b) & Sign))
+            return 0x7fc00000u;
+        return a_abs == Infinity ? a : b_abs == Infinity ? b : Add(a, b, mode);
+    }
     if (IsNormalizedPack(f)) return PackNormalized16(a, b, f == Function::PackSnorm16);
     if (ExtendedApproximation(f)) return EvalExtendedApproximation(f, a, mode);
     if (Approximation(f)) return EvalApproximation(f, a, mode);

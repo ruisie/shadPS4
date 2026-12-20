@@ -2241,6 +2241,7 @@ uint fp_ordered_key(uint x) {
     return (x&0x80000000u)!=0u?~x:x^0x80000000u;
 }
 bool fp_nan(uint x) { return (x&0x7fffffffu)>0x7f800000u; }
+bool fp_signaling_nan(uint x) { return fp_nan(x) && (x & 0x00400000u) == 0u; }
 uint fp_flush_output(uint x,uint mode) {
     return (mode&8u)==0u&&(x&0x7f800000u)==0u?x&0x80000000u:x;
 }
@@ -2446,6 +2447,7 @@ bool fp_valid_modifiers(uint f,uint modifiers) {
     return true;
 }
 bool fp_valid_operands(uint f,uint a,uint b,uint mode) {
+    if(f<=2u)return true;
     if(fp_is_normalized_pack(f))return !fp_nan(a)&&!fp_nan(b);
     if(fp_extended_approximation(f))return fp_extended_approximation_valid(f,a,mode);
     if(fp_approximation(f))return fp_approximation_admissible(f,a,mode);
@@ -2484,6 +2486,26 @@ uint fp_ternary(uint fn,uint a,uint b,uint c,uint mode) {
     return fp_flush_output(fn==2u?a:fn==3u?c:b,mode);
 }
 uint fp_eval(uint f,uint a,uint b,uint mode) {
+    if(f<=2u) {
+        a=fp_flush(a,mode);b=fp_flush(b,mode);
+        if(fp_signaling_nan(a))return a|0x00400000u;
+        if(fp_signaling_nan(b))return b|0x00400000u;
+        if(fp_nan(a))return a|0x00400000u;
+        if(fp_nan(b))return b|0x00400000u;
+        if(f==2u) {
+            uint aa=a&0x7fffffffu,bb=b&0x7fffffffu;
+            if((aa==0x7f800000u&&bb==0u)||(bb==0x7f800000u&&aa==0u))
+                return 0x7fc00000u;
+            if(aa==0x7f800000u||bb==0x7f800000u)
+                return ((a^b)&0x80000000u)|0x7f800000u;
+            return fp_mul(a,b,mode);
+        }
+        if(f==1u)b^=0x80000000u;
+        uint aa=a&0x7fffffffu,bb=b&0x7fffffffu;
+        if(aa==0x7f800000u&&bb==0x7f800000u&&((a^b)&0x80000000u)!=0u)
+            return 0x7fc00000u;
+        return aa==0x7f800000u?a:bb==0x7f800000u?b:fp_add(a,b,mode);
+    }
     if(fp_is_normalized_pack(f))return fp_pack_normalized16(a,b,f==FP_PACK_SNORM16);
     if(fp_extended_approximation(f))return fp_eval_extended_approximation(f,a,mode);
     if(fp_approximation(f))return fp_eval_approximation(f,a,mode);
@@ -3541,11 +3563,23 @@ uvec2 fp64_eval(uint f,uvec2 a,uvec2 b,uint mode){
     }
     b=fp64_flush(b,mode);
     if (f == 0u) {
+        if(fp64_signaling_nan(a))return uvec2(a.x,a.y|0x00080000u);
+        if(fp64_signaling_nan(b))return uvec2(b.x,b.y|0x00080000u);
+        if(fp64_nan(a))return uvec2(a.x,a.y|0x00080000u);
+        if(fp64_nan(b))return uvec2(b.x,b.y|0x00080000u);
+        if(fp64_infinity(a)&&fp64_infinity(b)&&((a.y^b.y)&0x80000000u)!=0u)
+            return uvec2(0u,0x7ff80000u);
         if (fp64_infinity(a)) return a;
         if (fp64_infinity(b)) return b;
         return fp64_add(a, b, mode);
     }
     if (f == 1u) {
+        if(fp64_signaling_nan(a))return uvec2(a.x,a.y|0x00080000u);
+        if(fp64_signaling_nan(b))return uvec2(b.x,b.y|0x00080000u);
+        if(fp64_nan(a))return uvec2(a.x,a.y|0x00080000u);
+        if(fp64_nan(b))return uvec2(b.x,b.y|0x00080000u);
+        if((fp64_infinity(a)&&fp64_zero(b))||(fp64_infinity(b)&&fp64_zero(a)))
+            return uvec2(0u,0x7ff80000u);
         if (fp64_infinity(a) || fp64_infinity(b))
             return uvec2(0u, 0x7ff00000u | ((a.y ^ b.y) & 0x80000000u));
         return fp64_mul(a, b, mode);
@@ -3749,6 +3783,7 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
     a = fp64_flush(a, mode);
     if (f >= 10u && f <= 13u) return fp64_finite(a);
     b = fp64_flush(b, mode);
+    if (f <= 1u) return true;
     bool root = f == 6u || f == 7u || f == 14u || f == 15u || f == 16u;
     if ((fp64_nan(a) || fp64_nan(b)) && !root) return false;
     if (f == 0u) return !fp64_infinity(a) || !fp64_infinity(b) || all(equal(a, b));

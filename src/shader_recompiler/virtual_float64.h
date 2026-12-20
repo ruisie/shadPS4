@@ -249,11 +249,23 @@ constexpr Bits Eval(Function f,Bits a,Bits b,Word mode) {
     }
     b=Flush(b,mode);
     if (f == Function::Add) {
+        if (IsSignalingNaN(a)) return QuietNaN(a);
+        if (IsSignalingNaN(b)) return QuietNaN(b);
+        if (IsNaN(a)) return QuietNaN(a);
+        if (IsNaN(b)) return QuietNaN(b);
+        if (IsInfinity(a) && IsInfinity(b) && ((a ^ b) & Sign))
+            return Bits{0x7ff8000000000000ull};
         if (IsInfinity(a)) return a;
         if (IsInfinity(b)) return b;
         return Add(a, b, mode);
     }
     if (f == Function::Mul) {
+        if (IsSignalingNaN(a)) return QuietNaN(a);
+        if (IsSignalingNaN(b)) return QuietNaN(b);
+        if (IsNaN(a)) return QuietNaN(a);
+        if (IsNaN(b)) return QuietNaN(b);
+        if ((IsInfinity(a) && IsZero(b)) || (IsInfinity(b) && IsZero(a)))
+            return Bits{0x7ff8000000000000ull};
         if (IsInfinity(a) || IsInfinity(b)) return ((a ^ b) & Sign) | Infinity;
         return Mul(a, b, mode);
     }
@@ -464,6 +476,8 @@ constexpr bool ReciprocalAdmissible(Bits x) {
     return Normal(x)&&Exponent(x)>=2&&Exponent(x)<=2044;
 }
 constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
+    if (f == Function::Add || f == Function::Mul)
+        return true;
     if ((f == Function::Min || f == Function::Max) && (IsSubnormal(a) || IsSubnormal(b)))
         return false;
     a = Flush(a, mode);
