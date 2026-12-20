@@ -613,9 +613,9 @@ enum class Conversion : Word { I32ToF64, U32ToF64, F32ToF64, F64ToI32, F64ToU32,
 constexpr bool WideSource(Conversion f) { return f>=Conversion::F64ToI32; }
 constexpr bool WideResult(Conversion f) { return !WideSource(f); }
 constexpr bool ConversionAdmissible(Conversion f, Bits input) {
-    if (f == Conversion::F32ToF64)
-        return Float32::Finite(Word(input)) || (Word(input) & ~Float32::Sign) == 0x7f800000u;
-    return !WideSource(f) || Finite(input) || (f == Conversion::F64ToF32 && IsInfinity(input));
+    if (f == Conversion::F32ToF64 || f == Conversion::F64ToF32)
+        return true;
+    return !WideSource(f) || Finite(input);
 }
 constexpr Bits FromInteger(Word input,bool signed_input) {
     const Bits sign=signed_input&&(input>>31)?Sign:0;
@@ -628,7 +628,11 @@ constexpr Bits FromF32(Word input,Word mode32) {
     input=Float32::FlushInput(input,mode32);
     const Bits sign=Bits(input&Float32::Sign)<<32;
     int exponent=int((input>>23)&255u);
-    if (exponent == 255) return sign | Infinity;
+    if (exponent == 255) {
+        const Word payload = input & Float32::Fraction;
+        return payload ? sign | Infinity | (Bits(payload) << 29) | (Bits{1} << 51)
+                       : sign | Infinity;
+    }
     Word sig=(input&Float32::Fraction)|(exponent?0x800000u:0u);
     if(!sig)return sign;
     if(!exponent)exponent=1;
@@ -639,6 +643,10 @@ constexpr Word ToF32(Bits input,Word mode64,Word mode32) {
     input=Flush(input,mode64);
     const Word sign=Word(input>>32)&Float32::Sign;
     if (IsInfinity(input)) return sign | 0x7f800000u;
+    if (IsNan(input)) {
+        const Word payload = Word((input & Fraction) >> 29) | 0x00400000u;
+        return sign | 0x7f800000u | payload;
+    }
     int exp=int((input>>52)&2047u);
     Bits sig=(input&Fraction)|(exp?Hidden:0);
     if(!sig)return sign;

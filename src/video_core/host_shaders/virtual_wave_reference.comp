@@ -3878,7 +3878,13 @@ uvec2 fp64_from_int(uint x,bool signed_input){
 uvec2 fp64_from_fp32(uint x,uint mode32){
     x=fp_flush(x,mode32);
     uint sign_bit=x&0x80000000u;int exp=int((x>>23u)&255u);
-    if (exp == 255) return uvec2(0u, sign_bit | 0x7ff00000u);
+    if (exp == 255) {
+        uint payload=x&0x7fffffu;
+        if(payload==0u)return uvec2(0u,sign_bit|0x7ff00000u);
+        uvec2 wide_payload=fp_shl64(uvec2(payload,0u),29u);
+        wide_payload.y|=sign_bit|0x7ff80000u;
+        return wide_payload;
+    }
     uint sig=(x&0x7fffffu)|(exp!=0?0x800000u:0u);
     if(sig==0u)return uvec2(0u,sign_bit);
     exp=max(exp,1);
@@ -3890,6 +3896,10 @@ uint fp64_to_fp32(uvec2 x,uint mode64,uint mode32){
     x=fp64_flush(x,mode64);
     uint sign_bit=x.y&0x80000000u;
     if (fp64_infinity(x)) return sign_bit | 0x7f800000u;
+    if (fp64_nan(x)) {
+        uint payload=shift_right_pair(uvec2(x.x,x.y&0xfffffu),29u,false).x;
+        return sign_bit|0x7f800000u|payload|0x00400000u;
+    }
     int exp=int((x.y>>20u)&2047u);
     uvec2 sig=uvec2(x.x,(x.y&0xfffffu)|(exp!=0?0x100000u:0u));
     if(empty_mask(sig))return sign_bit;
@@ -3915,8 +3925,8 @@ uvec2 fp64_convert(uint f,uvec2 x,uint mode32,uint mode64){
     return uvec2(fp64_to_fp32(x,mode64,mode32),0u);
 }
 bool fp64_conversion_admissible(uint f, uvec2 x) {
-    if (f == 2u) return fp_finite(x.x) || (x.x & 0x7fffffffu) == 0x7f800000u;
-    return f < 3u || fp64_finite(x) || (f == 5u && fp64_infinity(x));
+    if (f == 2u || f == 5u) return true;
+    return f < 3u || fp64_finite(x);
 }
 bool modifier_int_to_float(uint f){return f==31u||f==32u;}
 const uint MODIFIER_HALF_TO_F32 = 33u, MODIFIER_F32_TO_HALF = 34u;
