@@ -3,6 +3,7 @@
 
 #include <bit>
 
+#include "shader_recompiler/frontend/translate/native_texture_lowering.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/profile.h"
 
@@ -883,19 +884,6 @@ static u32 ImageSampleAddressCount(const InstControlMIMG& mimg, bool gather) {
     return count;
 }
 
-static bool IsPortableGatherOffset(u32 packed_offset) {
-    // Vulkan guarantees gather offsets in [-8, 7]. MIMG stores three signed
-    // six-bit components at X=[5:0], Y=[13:8], and Z=[21:16].
-    for (u32 shift = 0; shift <= 16; shift += 8) {
-        const u32 component = (packed_offset >> shift) & 0x3Fu;
-        const s32 signed_component = static_cast<s32>(component << 26) >> 26;
-        if (signed_component < -8 || signed_component > 7) {
-            return false;
-        }
-    }
-    return true;
-}
-
 IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::ScalarReg tsharp_reg,
                           const IR::ScalarReg sampler_reg, const IR::VectorReg addr_reg,
                           bool gather, u32 pc) {
@@ -1047,31 +1035,29 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
         return LogMissingOpcode(inst);
     }
 
-    const bool has_unrepresented_lod_modifier =
-        flags.test(MimgModifier::Lod) || flags.test(MimgModifier::LodBias) ||
-        flags.test(MimgModifier::LodClamp) || flags.test(MimgModifier::Level0) ||
-        flags.test(MimgModifier::Derivative) || flags.test(MimgModifier::CoarseDerivative);
-    bool has_portable_offset = !flags.test(MimgModifier::Offset);
+    TextureLowering::NativeGatherOperands proof{
+        .has_lod = flags.test(MimgModifier::Lod),
+        .has_bias = flags.test(MimgModifier::LodBias),
+        .has_lod_clamp = flags.test(MimgModifier::LodClamp),
+        .force_level_zero = flags.test(MimgModifier::Level0),
+        .has_derivatives = flags.test(MimgModifier::Derivative),
+        .has_coarse_derivatives = flags.test(MimgModifier::CoarseDerivative),
+        .is_depth = flags.test(MimgModifier::Pcf),
+        .has_offset = flags.test(MimgModifier::Offset),
+        .dmask = mimg.dmask,
+    };
     if (flags.test(MimgModifier::Offset)) {
-        // The existing SSA/SPIR-V path can express ConstOffset. A runtime
-        // Offset needs VK_KHR_maintenance8, which native translation cannot
-        // prove is enabled; it also cannot see device-specific gather limits.
-        const IR::F32 packed_offset = ir.GetVectorReg<IR::F32>(addr_reg + 4);
+        const IR::F32 packed_offset = ir.GetVectorReg<IR::F32>(
+            addr_reg + TextureLowering::GatherPackedOffsetVaddrIndex);
         if (packed_offset.IsImmediate()) {
-            has_portable_offset = IsPortableGatherOffset(
-                std::bit_cast<u32>(packed_offset.F32()));
+            proof.offset_is_constant = true;
+            proof.packed_offset = std::bit_cast<u32>(packed_offset.F32());
         }
     }
-    if (has_unrepresented_lod_modifier || !has_portable_offset) {
+    if (!TextureLowering::CanUseNativeGather(proof)) {
         // Mark the shader before stopping native translation so the pipeline
         // retries the original GCN instruction through virtual execution.
         info.requires_virtual_execution = true;
-        return LogMissingOpcode(inst);
-    }
-
-    // For gather4 instructions dmask selects which component to read and must
-    // have exactly one bit set. Depth comparison gathers select component R.
-    if (std::popcount(mimg.dmask) != 1 || (flags.test(MimgModifier::Pcf) && !(mimg.dmask & 1))) {
         return LogMissingOpcode(inst);
     }
 
