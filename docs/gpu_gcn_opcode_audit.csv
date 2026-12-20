@@ -152,10 +152,10 @@ S_ICACHE_INV,SOPP,19,FlowControl,,src/shader_recompiler/frontend/translate/scala
 S_INCPERFLEVEL,SOPP,20,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
 S_DECPERFLEVEL,SOPP,21,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
 S_TTRACEDATA,SOPP,22,DebugProfile,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,,
-S_CBRANCH_CDBGSYS,SOPP,23,Undefined,,,,
-S_CBRANCH_CDBGUSER,SOPP,24,Undefined,,,,
-S_CBRANCH_CDBGSYS_OR_USER,SOPP,25,Undefined,,,,
-S_CBRANCH_CDBGSYS_AND_USER,SOPP,26,Undefined,,,,
+S_CBRANCH_CDBGSYS,SOPP,23,Undefined,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
+S_CBRANCH_CDBGUSER,SOPP,24,Undefined,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
+S_CBRANCH_CDBGSYS_OR_USER,SOPP,25,Undefined,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
+S_CBRANCH_CDBGSYS_AND_USER,SOPP,26,Undefined,,src/shader_recompiler/frontend/translate/scalar_flow.cpp,yes,
 V_CMP_F_F32,VOPC,0,VectorALU,,,,
 V_CMP_LT_F32,VOPC,1,VectorALU,,,,
 V_CMP_EQ_F32,VOPC,2,VectorALU,,,,
@@ -330,7 +330,7 @@ V_CMP_GE_I64,VOPC,166,VectorALU,,src/shader_recompiler/frontend/translate/vector
 V_CMP_TRU_I64,VOPC,167,VectorALU,V_CMP_T_I64,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_T_I64,VOPC,167,VectorALU,V_CMP_TRU_I64,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_CMP_CLASS_F64,VOPC,168,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_CMP_LT_U16,VOPC,169,VectorALU,,,,
+V_CMP_LT_U16,VOPC,169,VectorALU,,,,tests/gcn/test_virtual_gcn.cpp
 V_CMP_EQ_U16,VOPC,170,VectorALU,,,,
 V_CMP_LE_U16,VOPC,171,VectorALU,,,,
 V_CMP_GT_U16,VOPC,172,VectorALU,,,,
@@ -572,7 +572,7 @@ V_QSAD_U8,VOP3,370,Undefined,V_QSAD_PK_U16_U8,src/shader_recompiler/frontend/tra
 V_QSAD_PK_U16_U8,VOP3,370,Undefined,V_QSAD_U8,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MQSAD_U8,VOP3,371,Undefined,V_MQSAD_PK_U16_U8,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MQSAD_PK_U16_U8,VOP3,371,Undefined,V_MQSAD_U8,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
-V_TRIG_PREOP_F64,VOP3,372,VectorALU,,,yes,
+V_TRIG_PREOP_F64,VOP3,372,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MQSAD_U32_U8,VOP3,373,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MAD_U64_U32,VOP3,374,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MAD_I64_I32,VOP3,375,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,

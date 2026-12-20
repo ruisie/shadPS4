@@ -137,7 +137,35 @@ static bool IsUnverifiedNativeFpApproximation(Opcode opcode) {
     case Opcode::V_SQRT_F32:
     case Opcode::V_RCP_F16:
     case Opcode::V_SQRT_F16:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool RequiresVirtualFpSemantics(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::V_DIV_SCALE_F32:
+    case Opcode::V_DIV_FMAS_F32:
+    case Opcode::V_DIV_FIXUP_F32:
+    case Opcode::V_DIV_SCALE_F64:
+    case Opcode::V_DIV_FMAS_F64:
+    case Opcode::V_DIV_FIXUP_F64:
+        // The native sequence has no proof for DIV_SCALE's VCC result,
+        // DIV_FMAS's VCC input, or DIV_FIXUP's guest exceptional-value and
+        // exception-state behavior. Keep the complete sequence on one path.
+        return true;
+    case Opcode::V_TRIG_PREOP_F64:
+        // Native FP64 arithmetic does not implement the guest pre-op's
+        // selector/exponent reduction and rounding contract.
+        return true;
+    case Opcode::V_PK_FMA_F16:
+        // The native path rounds an FP32 FMA and then packs to FP16. It does
+        // not prove the guest's single final FP16 rounding at halfway cases.
+        return true;
     case Opcode::V_SQRT_F64:
+        // GCN specifies an approximate square root; host OpSqrt does not prove
+        // the guest approximation or its edge cases.
         return true;
     default:
         return false;
@@ -571,6 +599,14 @@ bool Translator::TryEmitSdwaIntegerCompare(const GcnInst& inst) {
 }
 
 void Translator::EmitVectorAlu(const GcnInst& inst) {
+    if (RequiresVirtualFpSemantics(inst.opcode)) {
+        // LogMissingOpcode marks translation_failed and
+        // requires_virtual_execution. PipelineCache then drops this partial
+        // native IR before SPIR-V emission and returns the original GCN
+        // program to the virtual compiler, which validates the exact variant.
+        info.requires_virtual_execution = true;
+        return LogMissingOpcode(inst);
+    }
     if (IsUnverifiedNativeFpApproximation(inst.opcode)) {
         // Host reciprocal and square-root instructions do not establish the
         // guest approximation table or exceptional-value rules.  The virtual
@@ -909,15 +945,6 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         SetDst(inst.dst[0], ir.ConvertFToU(32, src));
         return;
     }
-    case Opcode::V_SQRT_F64: {
-        if (!profile.support_float64) {
-            info.requires_virtual_execution = true;
-            return LogMissingOpcode(inst);
-        }
-        const IR::F64 src{GetSrc64<IR::F64>(inst.src[0])};
-        SetDst64(inst.dst[0], ir.FPSqrt(src));
-        return;
-    }
     case Opcode::V_CVT_F32_I32:
         return V_CVT_F32_I32(inst);
     case Opcode::V_CVT_F32_U32:
@@ -1228,13 +1255,6 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_BFI_B32(inst);
     case Opcode::V_FMA_F32:
         return V_FMA_F32(inst);
-    case Opcode::V_DIV_FMAS_F32:
-    case Opcode::V_DIV_SCALE_F32:
-    case Opcode::V_DIV_FIXUP_F32:
-    case Opcode::V_DIV_FMAS_F64:
-    case Opcode::V_DIV_SCALE_F64:
-    case Opcode::V_DIV_FIXUP_F64:
-        return LogMissingOpcode(inst);
     case Opcode::V_MULLIT_F32: {
         const IR::F32 lhs{GetSrc<IR::F32>(inst.src[0])};
         const IR::F32 rhs{GetSrc<IR::F32>(inst.src[1])};

@@ -2702,7 +2702,11 @@ bool sample_level(uint start,uint w,uint h,uint x,uint y,uint cx,uint cy,ivec2 o
                   bool unnormalized,bool linear,uint component,uint border,uint gather_tap,
                   bool comparison,uint reference,uint compare_fn,uint reduction,bool border_layer,
                   out uint value) {
-    if (border_layer) { value = border; return true; }
+    if (border_layer) {
+        if (comparison) return compare_depth(reference,border,compare_fn,value);
+        value = border;
+        return true;
+    }
     int qx,qy;
     if(mirrored_border_mode(cx)) x &= 0x7fffffffu;
     if(mirrored_border_mode(cy)) y &= 0x7fffffffu;
@@ -3582,14 +3586,20 @@ void fp64_normalize(uvec2 x,out uvec2 sig,out int exp){
     if(!empty_mask(sig))while(sig.y<0x100000u){sig=fp_shl64(sig,1u);--exp;}
 }
 bool fp64_sqrt_admissible(uvec2 input_value, uint mode) {
-    input_value = fp64_flush(input_value, mode);
-    return all(equal(input_value, uvec2(0u, 0x80000000u))) ||
-           all(equal(input_value, uvec2(0u, 0x7ff00000u))) ||
-           (fp64_finite(input_value) && (input_value.y & 0x80000000u) == 0u);
+    // The virtual ABI has no exception-trap observer. Every IEEE operand can
+    // therefore produce a result without aborting the whole wave.
+    return true;
 }
 uvec2 fp64_sqrt(uvec2 input_value, uint mode) {
+    input_value = fp64_flush(input_value, mode);
     if (input_value.x == 0u && ((input_value.y & 0x7fffffffu) == 0u ||
                                 input_value.y == 0x7ff00000u)) return input_value;
+    if (fp64_nan(input_value)) {
+        input_value.y |= 0x00080000u;
+        return input_value;
+    }
+    if ((input_value.y & 0x80000000u) != 0u)
+        return uvec2(0u, 0x7ff80000u);
 
     uvec2 significand;
     int biased_exponent;
@@ -3649,8 +3659,12 @@ int fp64_compare_rsqrt_target(uvec2 q, uvec2 m) {
 uvec2 fp64_rsqrt(uvec2 input_value, uint mode) {
     input_value = fp64_flush(input_value, mode);
     if (fp64_zero(input_value)) return uvec2(0u, input_value.y | 0x7ff00000u);
+    if (fp64_nan(input_value)) {
+        input_value.y |= 0x00080000u;
+        return input_value;
+    }
+    if ((input_value.y & 0x80000000u) != 0u) return uvec2(0u, 0x7ff80000u);
     if (all(equal(input_value, uvec2(0u, 0x7ff00000u)))) return uvec2(0u);
-    if (!fp64_sqrt_admissible(input_value, mode)) return uvec2(0u, 0x7ff80000u);
 
     uvec2 significand;
     int biased_exponent;
@@ -3700,7 +3714,8 @@ bool fp64_alu_admissible(uint f, uvec2 a, uvec2 b, uint mode) {
     a = fp64_flush(a, mode);
     if (f >= 10u && f <= 13u) return fp64_finite(a);
     b = fp64_flush(b, mode);
-    if (fp64_nan(a) || fp64_nan(b)) return false;
+    bool root = f == 7u || f == 14u || f == 16u;
+    if ((fp64_nan(a) || fp64_nan(b)) && !root) return false;
     if (f == 0u) return !fp64_infinity(a) || !fp64_infinity(b) || all(equal(a, b));
     if (f == 1u) return !(fp64_infinity(a) && fp64_zero(b)) && !(fp64_infinity(b) && fp64_zero(a));
     if (f == 6u) return fp64_zero(a) || fp64_infinity(a) || fp64_rcp_admissible(a);
@@ -4222,7 +4237,8 @@ bool read_image_layout(uint start, uint count, out ImageSnapshotLayout image_lay
         (image_layout.kind >= 4u && image_layout.height != 1u) ||
         (image_layout.kind == 4u && image_layout.slices != 1u) ||
         ((words[start] & IMAGE_SNAPSHOT_DEPTH) != 0u &&
-         ((image_layout.kind > 1u && image_layout.kind != 3u) ||
+         ((image_layout.kind > 1u && image_layout.kind != 2u && image_layout.kind != 3u &&
+           image_layout.kind != 4u && image_layout.kind != 5u) ||
           (words[start] & IMAGE_SNAPSHOT_INTEGER) != 0u)) ||
         (image_layout.kind == 3u &&
          (image_layout.width != image_layout.height || image_layout.slices % 6u != 0u)))
@@ -4668,7 +4684,7 @@ uint step_image_load(uint base, uvec2 exec_mask, uvec2 valid, uint dst, uint a, 
     // face dimensions for LOD. Unnormalized coordinates remain gated; normalized
     // offsets are checked after conversion to face-local Q8 coordinates.
     if(cube&&unnormalized)return INVALID;
-    if((comparison&&volume)||(gather&&(volume||one_d)))return INVALID;
+    if(gather&&(volume||one_d))return INVALID;
     bool depth_snapshot=(words[start]&IMAGE_SNAPSHOT_DEPTH)!=0u;
     bool integer_snapshot=(words[start]&IMAGE_SNAPSHOT_INTEGER)!=0u;
     if(!query&&comparison!=depth_snapshot)return MEMORY_FAULT;

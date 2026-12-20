@@ -2884,6 +2884,92 @@ static void CheckGeometryOutputTopology() {
     }
 }
 
+static void CheckGeometryRasterStreamSelection() {
+    const T::PatchIdentity patch{};
+    const std::array<R::VertexOutput, 3> vertices{
+        R::VertexOutput{patch, {0, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {1, 0, 0, 0x3f800000u}, {}},
+        R::VertexOutput{patch, {0, 1, 0, 0x3f800000u}, {}},
+    };
+    const std::array<T::ReplayPrimitive, 1> primitives{{{patch, 0, 3, {0, 1, 2}, 2}}};
+    constexpr Word stream_mask = (1u << 1) | (1u << 2) | (1u << 3);
+    std::vector<Instruction> code;
+    for (Word vertex = 0; vertex < 4; ++vertex) {
+        for (Word stream = 1; stream <= 3; ++stream) {
+            const Word base = stream * 100;
+            code.push_back({Op::VImm, 0, 0, 0, base + vertex});
+            code.push_back({Op::VImm, 1, 0, 0, 0});
+            code.push_back({Op::VImm, 2, 0, 0, 0});
+            code.push_back({Op::VImm, 3, 0, 0, 0x3f800000u});
+            code.push_back({Op::Export, 12, 15, 0, 0x03020100u});
+            const Word mode = 2u | (vertex % 2 == 1 ? 1u : 0u);
+            code.push_back({Op::GeometryEmit, 0, 0, 8,
+                            mode | GeometryEmitStream(stream)});
+        }
+    }
+    code.push_back({Op::Halt});
+
+    R::CpuDrawBackend backend;
+    for (Word selected_stream = 1; selected_stream <= 3; ++selected_stream) {
+        const R::GeometryStage stage{.code = code,
+                                     .input_corners = 3,
+                                     .input_slot = 4,
+                                     .output_slot = 8,
+                                     .max_vertices = 4,
+                                     .output_corners = 2,
+                                     .raster_stream = selected_stream,
+                                     .output_stream_mask = stream_mask};
+        const auto draw = R::ExecuteGeometryStage(vertices, primitives, stage, backend, false);
+        assert(draw.status == R::DrawStatus::Success);
+        assert(draw.vertices.size() == 4 && draw.primitives.size() == 2);
+        for (Word i = 0; i < draw.vertices.size(); ++i) {
+            assert(draw.vertices[i].position[0] == selected_stream * 100 + i);
+            assert(draw.vertices[i].position[3] == 0x3f800000u);
+        }
+        for (Word i = 0; i < draw.primitives.size(); ++i) {
+            assert(draw.primitives[i].corners == 2);
+            assert(draw.primitives[i].output_slots[0] == i * 2);
+            assert(draw.primitives[i].output_slots[1] == i * 2 + 1);
+        }
+    }
+
+    const R::GeometryStage unselected{.code = code,
+                                      .input_corners = 3,
+                                      .input_slot = 4,
+                                      .output_slot = 8,
+                                      .max_vertices = 4,
+                                      .output_corners = 2,
+                                      .raster_stream = 0,
+                                      .output_stream_mask = stream_mask};
+    const auto no_selected_stream =
+        R::ExecuteGeometryStage(vertices, primitives, unselected, backend, false);
+    assert(no_selected_stream.status == R::DrawStatus::Success);
+    assert(no_selected_stream.vertices.empty() && no_selected_stream.primitives.empty());
+
+    auto unselected_emit = code;
+    bool replaced_stream = false;
+    for (auto& inst : unselected_emit) {
+        if (inst.op == Op::GeometryEmit) {
+            inst.imm = (inst.imm & ~GeometryEmitStreamMask) | GeometryEmitStream(0);
+            replaced_stream = true;
+            break;
+        }
+    }
+    assert(replaced_stream);
+    auto rejected = unselected;
+    rejected.code = unselected_emit;
+    assert(R::ExecuteGeometryStage(vertices, primitives, rejected, backend, false).status ==
+           R::DrawStatus::UnsupportedStage);
+
+    const std::array<Instruction, 1> no_emit{{{Op::Halt}}};
+    auto empty = unselected;
+    empty.code = no_emit;
+    empty.output_stream_mask = 1;
+    const auto no_output = R::ExecuteGeometryStage(vertices, primitives, empty, backend, false);
+    assert(no_output.status == R::DrawStatus::Success);
+    assert(no_output.vertices.empty() && no_output.primitives.empty());
+}
+
 static void CheckRectangleDistanceAdmission() {
     const auto bits = [](float value) { return std::bit_cast<Word>(value); };
     const T::PatchIdentity patch{};
@@ -3034,6 +3120,7 @@ int main() {
     CheckVertexAndTesOutputSlotLayouts();
     CheckGeometryOutputSlotLayouts();
     CheckGeometryOutputTopology();
+    CheckGeometryRasterStreamSelection();
     CheckRectangleDistanceAdmission();
     CheckVertexLayerKillConflict();
     CheckScheduledTessellation();

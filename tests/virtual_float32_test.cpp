@@ -177,6 +177,8 @@ static void TestExtended64() {
     constexpr D::Bits one = 0x3ff0000000000000ull;
     constexpr D::Bits half = 0x3fe0000000000000ull;
     constexpr D::Bits minimum = 0x0010000000000000ull;
+    constexpr D::Bits quiet_nan = 0x7ff8000000000000ull;
+    constexpr D::Bits signaling_nan = 0x7ff0000000000001ull;
     assert(D::Eval(F::Fract, 0xbff8000000000000ull, 0, 12) == half);
     assert(D::Eval(F::FrexpExponent, one, 0, 12) == 1);
     assert(D::Eval(F::FrexpMantissa, one, 0, 12) == half);
@@ -184,6 +186,14 @@ static void TestExtended64() {
     for (Word mode = 0; mode < 16; ++mode) {
         assert(D::Eval(F::Ldexp, minimum, 0xffffffffu, mode) ==
                ((mode & 8u) ? minimum / 2 : 0u));
+    }
+    for (Word mode = 0; mode < 16; ++mode) {
+        assert(D::SqrtAdmissible(D::Sign | one, mode));
+        assert(D::Sqrt(D::Sign | one, mode) == quiet_nan);
+        assert(D::Sqrt(D::Sign | D::Infinity, mode) == quiet_nan);
+        assert(D::Sqrt(signaling_nan, mode) == (signaling_nan | (D::Hidden >> 1)));
+        assert(D::Eval(F::ReciprocalSqrt, D::Sign | one, 0, mode) == quiet_nan);
+        assert(D::Eval(F::ReciprocalSqrt, D::Sign, 0, mode) == (D::Sign | D::Infinity));
     }
     std::mt19937_64 rng(314159);
     for (unsigned i = 0; i < 100000; ++i) {

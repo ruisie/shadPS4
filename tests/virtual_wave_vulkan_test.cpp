@@ -5200,6 +5200,7 @@ static unsigned TestExtendedAlu(Device& device, Vulkan::VirtualWaveReference& vm
         Mask result;
     };
     constexpr Mask double_one = 0x3ff0000000000000ull, double_half = 0x3fe0000000000000ull;
+    constexpr Mask double_qnan = 0x7ff8000000000000ull;
     constexpr Case64 doubles[] = {
         {D::Fract, 0xbff8000000000000ull, 0, double_half},
         {D::FrexpExponent, double_one, 0, 1},
@@ -5208,6 +5209,11 @@ static unsigned TestExtendedAlu(Device& device, Vulkan::VirtualWaveReference& vm
         {D::Ldexp, double_one, 0xffffffffu, double_half},
         {D::Ldexp, double_one, 0x7fffffffu, 0x7ff0000000000000ull},
         {D::Ldexp, 0x0010000000000000ull, 0xffffffffu, 0x0008000000000000ull},
+        {D::Sqrt, 0xbff0000000000000ull, 0, double_qnan},
+        {D::Sqrt, 0xfff0000000000000ull, 0, double_qnan},
+        {D::Sqrt, 0x7ff0000000000001ull, 0, 0x7ff8000000000001ull},
+        {D::ReciprocalSqrt, 0xbff0000000000000ull, 0, double_qnan},
+        {D::ReciprocalSqrt, 0x8000000000000000ull, 0, 0xfff0000000000000ull},
     };
     for (const auto& test : doubles) {
         WorkgroupState group(64, 0);

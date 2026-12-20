@@ -2917,7 +2917,7 @@ private:
         // the selected face before seamless filtering.
         if (cube && unnormalized)
             return Status::InvalidProgram;
-        if ((comparison && volume) || (gather && (volume || one_d)))
+        if (gather && (volume || one_d))
             return Status::InvalidProgram;
         const bool depth_snapshot = (data[0] & ImageSnapshotDepth) != 0;
         const bool integer_snapshot = (data[0] & ImageSnapshotInteger) != 0;
@@ -3293,7 +3293,8 @@ private:
                 const Word border = border_color[component];
                 const auto sample_layer = [&](Word layer) -> std::optional<Word> {
                     if (layer == depth)
-                        return border;
+                        return comparison ? CompareDepth(reference, border, compare_function)
+                                          : std::optional<Word>{border};
                     const auto fetch = [&](std::int32_t tx, std::int32_t ty) -> std::optional<Word> {
                         const Word sx = AddressTexel(tx, w, clamp_x);
                         const Word sy = AddressTexel(ty, h, clamp_y);

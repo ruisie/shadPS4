@@ -331,20 +331,19 @@ constexpr void Normalize(Bits x,Bits& sig,int& exp) {
     if(!exp)exp=1;
     if(sig)while(sig<Hidden){sig<<=1;--exp;}
 }
-constexpr bool SqrtAdmissible(Bits input, Word mode) {
-    input = Flush(input, mode);
-    // Negative infinity is an invalid square-root operand, but unlike an
-    // arbitrary negative finite value it has a fixed IEEE invalid-result
-    // candidate. Keep ordinary negative values rejected until their guest
-    // exception/payload behavior is measured.
-    return input == Sign || input == Infinity || input == (Sign | Infinity) ||
-           (Finite(input) && !(input & Sign));
+constexpr bool SqrtAdmissible(Bits, Word) {
+    // Ordinary shader execution has no exception-trap observer in this
+    // virtual ABI. Preserve the IEEE result for every operand instead of
+    // failing the complete wave on a negative value or a NaN.
+    return true;
 }
 constexpr Bits Sqrt(Bits input, Word mode) {
     if (!(input & ~Sign) || input == Infinity)
         return input;
-    if (input == (Sign | Infinity))
-        return QuietNaN(input & ~Sign);
+    if (IsNaN(input))
+        return QuietNaN(input);
+    if (input & Sign)
+        return Infinity | (Hidden >> 1);
 
     Bits significand;
     int biased_exponent;
@@ -407,12 +406,12 @@ constexpr Bits ReciprocalSqrt(Bits input, Word mode) {
     input = Flush(input, mode);
     if (IsZero(input))
         return input | Infinity;
+    if (IsNaN(input))
+        return QuietNaN(input);
+    if (input & Sign)
+        return Infinity | (Hidden >> 1);
     if (input == Infinity)
         return 0;
-    if (input == (Sign | Infinity))
-        return QuietNaN(input & ~Sign);
-    if (!SqrtAdmissible(input, mode))
-        return Infinity | (Hidden >> 1); // guarded by AluAdmissible
 
     Bits significand;
     int biased_exponent;
@@ -470,7 +469,9 @@ constexpr bool AluAdmissible(Function f, Bits a, Bits b, Word mode) {
     if (f >= Function::Fract && f <= Function::Ldexp)
         return Finite(a);
     b = Flush(b, mode);
-    if (IsNaN(a) || IsNaN(b)) return false;
+    const bool root = f == Function::ReciprocalSqrt ||
+                      f == Function::ReciprocalSqrtClamp || f == Function::Sqrt;
+    if ((IsNaN(a) && !root) || IsNaN(b)) return false;
     switch (f) {
     case Function::Add:
         return !IsInfinity(a) || !IsInfinity(b) || a == b;

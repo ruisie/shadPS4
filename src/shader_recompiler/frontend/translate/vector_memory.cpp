@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
+
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/profile.h"
 
@@ -881,6 +883,19 @@ static u32 ImageSampleAddressCount(const InstControlMIMG& mimg, bool gather) {
     return count;
 }
 
+static bool IsPortableGatherOffset(u32 packed_offset) {
+    // Vulkan guarantees gather offsets in [-8, 7]. MIMG stores three signed
+    // six-bit components at X=[5:0], Y=[13:8], and Z=[21:16].
+    for (u32 shift = 0; shift <= 16; shift += 8) {
+        const u32 component = (packed_offset >> shift) & 0x3Fu;
+        const s32 signed_component = static_cast<s32>(component << 26) >> 26;
+        if (signed_component < -8 || signed_component > 7) {
+            return false;
+        }
+    }
+    return true;
+}
+
 IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::ScalarReg tsharp_reg,
                           const IR::ScalarReg sampler_reg, const IR::VectorReg addr_reg,
                           bool gather, u32 pc) {
@@ -1025,17 +1040,32 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
     const IR::ScalarReg sampler_reg{inst.src[3].code * 4};
     const auto flags = MimgModifierFlags(mimg.mod);
 
-    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc || flags.test(MimgModifier::Lod) ||
-        flags.test(MimgModifier::LodBias) ||
-        flags.test(MimgModifier::LodClamp) || flags.test(MimgModifier::Level0) ||
-        flags.test(MimgModifier::Derivative) ||
-        flags.test(MimgModifier::CoarseDerivative) ||
+    if (mimg.tfe || mimg.lwe || mimg.glc || mimg.slc ||
         inst.src[0].code > 256 - ImageSampleAddressCount(mimg, true) ||
         inst.dst[0].code > 252 || inst.src[2].code * 4 > (mimg.r128 ? 252u : 248u) ||
         inst.src[3].code * 4 > 252u) {
-        // The native gather emitter has no LOD/bias/min-LOD operands. Do not
-        // silently turn the guest gather variant into implicit-LOD gather, and
-        // do not drop status or coherence state from the MIMG instruction.
+        return LogMissingOpcode(inst);
+    }
+
+    const bool has_unrepresented_lod_modifier =
+        flags.test(MimgModifier::Lod) || flags.test(MimgModifier::LodBias) ||
+        flags.test(MimgModifier::LodClamp) || flags.test(MimgModifier::Level0) ||
+        flags.test(MimgModifier::Derivative) || flags.test(MimgModifier::CoarseDerivative);
+    bool has_portable_offset = !flags.test(MimgModifier::Offset);
+    if (flags.test(MimgModifier::Offset)) {
+        // The existing SSA/SPIR-V path can express ConstOffset. A runtime
+        // Offset needs VK_KHR_maintenance8, which native translation cannot
+        // prove is enabled; it also cannot see device-specific gather limits.
+        const IR::F32 packed_offset = ir.GetVectorReg<IR::F32>(addr_reg + 4);
+        if (packed_offset.IsImmediate()) {
+            has_portable_offset = IsPortableGatherOffset(
+                std::bit_cast<u32>(packed_offset.F32()));
+        }
+    }
+    if (has_unrepresented_lod_modifier || !has_portable_offset) {
+        // Mark the shader before stopping native translation so the pipeline
+        // retries the original GCN instruction through virtual execution.
+        info.requires_virtual_execution = true;
         return LogMissingOpcode(inst);
     }
 

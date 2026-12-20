@@ -290,6 +290,14 @@ void Rasterizer::EliminateFastClear() {
     ScopeMarkerEnd();
 }
 
+static u32 GetRasterStream(const AmdGpu::Regs& regs) {
+    const auto& config = regs.vgt_strmout_config;
+    if (!config.use_rast_stream_mask)
+        return config.rast_stream;
+    const u32 mask = config.rast_stream_mask;
+    return mask && std::has_single_bit(mask) ? std::countr_zero(mask) : 4u;
+}
+
 static bool UsesPointSprites(const AmdGpu::Regs& regs) {
     const u32 interp_control = regs.reg_array[0xA1B5]; // SPI_INTERP_CONTROL_0
     if (!(interp_control & 2u))
@@ -298,8 +306,11 @@ static bool UsesPointSprites(const AmdGpu::Regs& regs) {
     const bool geometry = stage == AmdGpu::ShaderStageEnable::EsGs ||
                           stage == AmdGpu::ShaderStageEnable::LsHsEsGs;
     const bool tessellation = stage == AmdGpu::ShaderStageEnable::LsHs;
-    const bool points = geometry ? regs.vgt_gs_out_prim_type.GetPrimitiveType(0) ==
-                                       AmdGpu::GsOutputPrimitiveType::PointList
+    const u32 raster_stream = GetRasterStream(regs);
+    const bool points = geometry
+                            ? raster_stream < 4 &&
+                                  regs.vgt_gs_out_prim_type.GetPrimitiveType(raster_stream) ==
+                                      AmdGpu::GsOutputPrimitiveType::PointList
                         : tessellation ? regs.tess_config.topology ==
                                              AmdGpu::TessellationTopology::Point
                                        : regs.primitive_type == AmdGpu::PrimitiveType::PointList;
@@ -1278,7 +1289,7 @@ struct VirtualSampledImage {
             return std::nullopt;
         // Promote only formats understood by the native depth view mapping.
         // Guard before constructing ImageDesc, whose promotion asserts otherwise.
-        if (depth && ((!image_flat && !cube) || one_d ||
+        if (depth && ((!image_flat && !volume && !cube) ||
             !((sharp.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
                (sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float ||
                 sharp.GetNumberFmt() == AmdGpu::NumberFormat::Uint)) ||
@@ -2713,9 +2724,8 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     const u32 raster_stream_mask = regs.vgt_strmout_config.rast_stream_mask;
     const bool raster_stream_mask_unsupported = geometry && use_raster_stream_mask &&
         (!raster_stream_mask || !std::has_single_bit(raster_stream_mask));
-    const u32 raster_stream = geometry && use_raster_stream_mask && raster_stream_mask
-                                  ? std::countr_zero(raster_stream_mask)
-                                  : regs.vgt_strmout_config.rast_stream;
+    const u32 raster_stream = geometry ? GetRasterStream(regs)
+                                       : regs.vgt_strmout_config.rast_stream;
     const bool streamout_enabled = geometry &&
         (regs.vgt_strmout_config.streamout_0_en || regs.vgt_strmout_config.streamout_1_en ||
          regs.vgt_strmout_config.streamout_2_en || regs.vgt_strmout_config.streamout_3_en ||
@@ -2732,7 +2742,11 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
         (regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCw ||
          regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCcw);
     const bool point_draw = regs.primitive_type == AmdGpu::PrimitiveType::PointList;
-    const auto gs_output_type = regs.vgt_gs_out_prim_type.GetPrimitiveType(0);
+    // RAST_STREAM is only a GS selector. Without GS the register can still
+    // contain an unrelated/stale value (including 4..7), so do not pass it to
+    // the four-entry per-stream GS type decoder.
+    const auto gs_output_type = regs.vgt_gs_out_prim_type.GetPrimitiveType(
+        geometry ? raster_stream : 0);
     const bool geometry_point_output =
         geometry && gs_output_type == AmdGpu::GsOutputPrimitiveType::PointList;
     const bool geometry_line_output =
@@ -3749,14 +3763,17 @@ bool Rasterizer::ExecuteVirtualGraphics(bool is_indexed, u32 index_offset,
     constexpr u32 gs_input_slot = 120, gs_output_slot = 124;
     if (geometry) {
         const u32 input_components = regs.vgt_esgs_ring_itemsize;
-        const u32 output_components = regs.vgt_gs_vert_itemsize[0];
+        // The copy/raster stream has its own ring stride and primitive type.
+        // The virtual export ring contains the same declared outputs for each
+        // emitted stream, while the selected stream controls the copy-shader
+        // byte offsets and primitive assembly below.
+        const u32 output_components = regs.vgt_gs_vert_itemsize[raster_stream];
         const u32 max_vertices = regs.vgt_gs_max_vert_out;
         if (regs.vgt_gs_mode.onchip || regs.vgt_gs_mode.es_passthru ||
             regs.vgt_gs_instance_cnt.IsEnabled() ||
             input_components < 4 || input_components > 132 || input_components % 4 ||
             !output_components || output_components > 132 || !max_vertices || max_vertices > 256 ||
-            regs.vgt_gs_vert_itemsize[1] || regs.vgt_gs_vert_itemsize[2] ||
-            regs.vgt_gs_vert_itemsize[3] || !regs.vs_program.Address<u32*>())
+            !regs.vs_program.Address<u32*>())
             return false;
         switch (gs_output_type) {
         case AmdGpu::GsOutputPrimitiveType::PointList:
