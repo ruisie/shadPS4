@@ -88,9 +88,10 @@ carry/exception の観測範囲が一致した後。
   独立に確認し、F32 の NaN payload を上位へ合成しない。
 - SOPP の SETKILL は ISA 上 `KILL = SIMM16[0]`。mutable な wave bit を
   native unconditional discard で置換する形は観測可能な差が消える場合に限る。
-  ISA 12-72 の CLREXCP は SIMD 内の wave exception state を消去する。
-  virtual で `s_getreg_b32` などから読める bits と trap の関係を確定し、
-  clear の前後で EXEC、VCC、SCC を独立に保存する。未観測の status を常に 0 にしない。
+  ISA 12-72 の CLREXCP は SIMD 内の wave exception state を消去する。公開 Sea Islands
+  ISA の TRAPSTS register code 3 と EXCP[8:0] を実装対象にする。例外源ごとの sticky bit
+  記録は未実装なので FP/メモリ演算後の読み出しは拒否し、CLREXCP 後だけ既知の 0 を返す。
+  MODE.EXCP_EN の trap delivery は handler/restart がなく admission で拒否する。
 
 ## CD と Graphics 実機データ
 

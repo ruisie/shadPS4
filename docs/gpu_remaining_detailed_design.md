@@ -723,8 +723,10 @@ The new micro-op ABI is 55. The scalar path also implements immediate multiply, 
 scans and 64-bit bit set/clear without altering SCC where not written by the guest operation.
 Capture actual PS4 Base/Neo modes, signed scan all-sign-bit cases, pair aliasing, SCC, FP64
 subnormal/overflow/tie behavior, NaN classification and VCC/EXEC across lane 31/32. Differential
-CPU/Vulkan tests are authored. FMA, reciprocal/divide/sqrt, width conversions, general source
-modifiers and exception state still need implementation and verification.
+CPU/Vulkan tests are authored. FMA, reciprocal/divide/sqrt, width conversions and general source
+modifiers still need implementation and verification. `V_CLREXCP` and `TRAPSTS.EXCP[8:0]` now
+have wave backing in CPU/Vulkan execution; individual exception sources and trap delivery remain
+unimplemented, so status reads after FP or memory operations fail closed until the next clear.
 
 ### FP64 conversions, fused operations and restricted division
 
@@ -756,8 +758,8 @@ and numerator-zero results use `sign(S1) XOR sign(S2)`. For finite nonzero
 inputs the S0 candidate, including its sign, is retained; a NaN candidate is
 repaired by the integer divider. CPU and GLSL apply the same rule after MODE
 input flush. The NaN priority and canonical invalid-pair result are also
-implemented. These are public-GCN candidates, not PS4 observations. Guest
-exception status and trap behavior remain unverified.
+implemented. These are public-GCN candidates, not PS4 observations. Guest exception-bit updates
+and trap behavior remain unverified; currently affected status reads fail closed as described above.
 See the [Vega DIV_FIXUP operand and result rules](https://docs.amd.com/api/khub/documents/7wRUzLpZ~JcaXrupC32ZVA/content#page=169).
 
 The FP64 DIV_FIXUP path uses the same signed zero/infinity and candidate

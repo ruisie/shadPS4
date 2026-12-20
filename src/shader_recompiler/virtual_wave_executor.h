@@ -66,6 +66,10 @@ struct WaveState {
     std::uint16_t float_mode_override{};
     Word sleep_ticks{};
     Word priority{};
+    // Only TRAPSTS.EXCP[8:0] is represented. Any operation that can raise an
+    // exception or memory trap invalidates the snapshot until V_CLREXCP.
+    Word exception_status{};
+    bool exception_status_known{true};
     // Fragment replay may carry helper lanes for quad operations while only
     // exported lanes are eligible to affect wave synchronization.
     bool gws_export_mask{};
@@ -223,7 +227,57 @@ enum class Op : std::uint8_t {
     ScalarReadStatus,
     Sleep,
     SetPriority,
+    ScalarReadTrapStatus,
+    ClearExceptions,
 };
+
+constexpr bool MayChangeExceptionStatus(Op op) {
+    switch (op) {
+    case Op::FloatAlu:
+    case Op::FloatCompare:
+    case Op::FloatFma:
+    case Op::Float64Compare:
+    case Op::Float64Alu:
+    case Op::Float64Convert:
+    case Op::Float64Fma:
+    case Op::Float64Divide:
+    case Op::DppAlu:
+    case Op::SdwaAlu:
+    case Op::FloatClass:
+    case Op::Float16Alu:
+    case Op::PackedFloat16Alu:
+    case Op::Float32Divide:
+    case Op::Half16Alu:
+    case Op::MixedFloatAlu:
+    case Op::VectorTernary:
+    case Op::Float64TrigPreop:
+    case Op::ImageLoad2D:
+    case Op::ImageStore2D:
+    case Op::ImageAtomic2D:
+    case Op::BufferRead32:
+    case Op::BufferWrite32:
+    case Op::BufferTransfer:
+    case Op::FormattedBufferRead:
+    case Op::BufferAtomic32:
+    case Op::BufferAtomic64:
+    case Op::ScalarMemoryRead:
+    case Op::ScalarBufferRead:
+    case Op::LdsRead32:
+    case Op::LdsWrite32:
+    case Op::LdsAtomicAdd32:
+    case Op::LdsTransfer:
+    case Op::LdsWideAccess:
+    case Op::LdsSource2:
+    case Op::GdsAccess32:
+    case Op::GdsAccess64:
+    case Op::GeometryRead:
+    case Op::GeometryEmit:
+    case Op::PatchMemoryTransfer:
+        return true;
+    default:
+        return false;
+    }
+}
 
 // SETPC has no link destination; SWAPPC writes the next guest byte address.
 inline constexpr Word NoPcLink = 128;
@@ -1579,6 +1633,7 @@ constexpr bool IsVectorInstruction(const Instruction& inst) {
     case Op::VectorMaskAlu:
     case Op::Gws:
     case Op::Float64TrigPreop:
+    case Op::ClearExceptions:
         return true;
     case Op::SpecialMove:
         return inst.dst >= 256u;
@@ -1632,8 +1687,11 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         ++s.pc;
         return Status::Advanced;
     };
+    if (MayChangeExceptionStatus(i.op))
+        s.exception_status_known = false;
     if (s.float_mode_override && i.op != Op::ScalarReadFloatMode &&
-        i.op != Op::ScalarWriteFloatMode)
+        i.op != Op::ScalarWriteFloatMode && i.op != Op::ScalarReadTrapStatus &&
+        i.op != Op::ClearExceptions)
         i.imm = ApplyInstructionFloatMode(i.op, i.imm, s.float_mode_override);
     const auto target = [&] {
         s.pc = static_cast<std::size_t>(i.imm);
@@ -1700,6 +1758,16 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
                             (!s.exec ? Gcn::StatusExecZero : 0u) |
                             (!s.vcc ? Gcn::StatusVccZero : 0u) | Gcn::StatusValid;
         s.SetScalar(i.dst, field.Read(status));
+        return next();
+    }
+    case Op::ScalarReadTrapStatus: {
+        const Gcn::HardwareRegisterField field{Gcn::TrapStatusRegister, i.a, i.b};
+        if (i.dst >= OrdinaryScalarRegisters || i.imm ||
+            !Gcn::IsTrapExceptionField(field))
+            return Status::InvalidProgram;
+        if (!s.exception_status_known)
+            return Status::UndefinedInput;
+        s.SetScalar(i.dst, field.Read(s.exception_status));
         return next();
     }
     case Op::ScalarPcImmediate:
@@ -3801,6 +3869,12 @@ inline Status Step(WaveState& s, std::span<const Instruction> code,
         if (i.dst || i.a || i.b || i.imm > 3u)
             return Status::InvalidProgram;
         s.priority = i.imm;
+        return next();
+    case Op::ClearExceptions:
+        if (i.dst || i.a || i.b || i.imm)
+            return Status::InvalidProgram;
+        s.exception_status &= ~Gcn::TrapExceptionMask;
+        s.exception_status_known = true;
         return next();
     }
     return Status::InvalidProgram;

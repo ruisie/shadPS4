@@ -75,6 +75,7 @@ const uint SET_KILL = 99u;
 const uint FORK = 100u, JOIN = 101u, FORK_GLOBAL = 102u;
 const uint SCALAR_READ_FLOAT_MODE = 103u, SCALAR_WRITE_FLOAT_MODE = 104u;
 const uint SCALAR_READ_STATUS = 105u, SLEEP = 106u, SET_PRIORITY = 107u;
+const uint SCALAR_READ_TRAP_STATUS = 108u, CLEAR_EXCEPTIONS = 109u;
 const uint STATUS_SCC = 1u, STATUS_EXECZ = 1u << 9u, STATUS_VCCZ = 1u << 10u;
 const uint STATUS_VALID = 1u << 16u;
 const uint LOGICAL_WAVE_STATUS = STATUS_SCC | STATUS_EXECZ | STATUS_VCCZ | STATUS_VALID;
@@ -187,9 +188,10 @@ const uint INTERP_DEFINED = 34063u, INTERP_VALUES = 34191u;
 const uint EXPORT_LANES = 34575u, EXPORT_VALID = 34577u;
 const uint MEMTIME = 34579u, MEMTIME_DEFINED = 34581u, VSKIP = 34582u, KILLED = 34583u;
 const uint CSP = 34584u, FLOAT_MODE_OVERRIDE = 34585u, SLEEP_TICKS = 34586u,
-           PRIORITY = 34587u, GWS_EXPORT_MASK = 34588u;
+           PRIORITY = 34587u, GWS_EXPORT_MASK = 34588u, EXCEPTION_STATUS = 34589u,
+           EXCEPTION_STATUS_KNOWN = 34590u;
 const uint EXPORT_DONE_BIT = 1u, EXPORT_VALID_MASK_BIT = 2u;
-const uint WAVE_WORDS = 34589u;
+const uint WAVE_WORDS = 34591u;
 const uint GUEST_LDS_M0_BOUND = 1u << 30u;
 const uint LANE_PRIVATE_LDS = 1u << 31u;
 
@@ -241,12 +243,32 @@ bool is_vector_op(uint op, uint dst, uint imm) {
     case GDS_ACCESS: case GDS_ACCESS64: case FORMATTED_BUFFER_READ:
     case PACKED_FLOAT16_ALU: case PACKED_INTEGER16_ALU: case FLOAT32_DIVIDE:
     case HALF16_ALU: case MIXED_FLOAT_ALU: case VECTOR_QUAD_SAD: case VECTOR_MASK_ALU:
-    case GWS: case FLOAT64_TRIG_PREOP: case BUFFER_TRANSFER:
+    case GWS: case FLOAT64_TRIG_PREOP: case BUFFER_TRANSFER: case CLEAR_EXCEPTIONS:
         return true;
     case SPECIAL_MOVE:
         return dst >= 256u;
     case RELATIVE_MOVE:
         return (imm & 1u) != 0u;
+    default:
+        return false;
+    }
+}
+
+bool may_change_exception_status(uint op) {
+    switch (op) {
+    case FLOAT_ALU: case FLOAT_COMPARE: case FLOAT_FMA: case FLOAT64_COMPARE:
+    case FLOAT64_ALU: case FLOAT64_CONVERT: case FLOAT64_FMA: case FLOAT64_DIVIDE:
+    case DPP_ALU: case SDWA_ALU: case FLOAT_CLASS: case FLOAT16_ALU:
+    case PACKED_FLOAT16_ALU: case FLOAT32_DIVIDE: case HALF16_ALU:
+    case MIXED_FLOAT_ALU: case VECTOR_TERNARY: case FLOAT64_TRIG_PREOP:
+    case IMAGE_LOAD_2D: case IMAGE_STORE_2D: case IMAGE_ATOMIC_2D:
+    case BUFFER_READ: case BUFFER_WRITE: case BUFFER_ATOMIC: case BUFFER_ATOMIC64:
+    case BUFFER_TRANSFER: case FORMATTED_BUFFER_READ: case SCALAR_MEMORY_READ:
+    case SCALAR_BUFFER_READ: case LDS_READ: case LDS_WRITE: case LDS_ADD:
+    case LDS_TRANSFER: case LDS_SOURCE2: case LDS_WIDE: case GDS_ACCESS:
+    case GDS_ACCESS64: case GEOMETRY_READ: case GEOMETRY_EMIT:
+    case PATCH_MEMORY_TRANSFER:
+        return true;
     default:
         return false;
     }
@@ -6229,8 +6251,10 @@ uint step_wave(uint w) {
         words[base + PC] = pc + 1u;
         return ADVANCED;
     }
+    if (may_change_exception_status(op)) words[base + EXCEPTION_STATUS_KNOWN] = 0u;
     if (words[base + FLOAT_MODE_OVERRIDE] != 0u && op != SCALAR_READ_FLOAT_MODE &&
-        op != SCALAR_WRITE_FLOAT_MODE)
+        op != SCALAR_WRITE_FLOAT_MODE && op != SCALAR_READ_TRAP_STATUS &&
+        op != CLEAR_EXCEPTIONS)
         imm.x = apply_float_mode(op, imm.x, words[base + FLOAT_MODE_OVERRIDE], imm.y);
     if (op == GWS) {
         bool retired;
@@ -6326,6 +6350,20 @@ uint step_wave(uint w) {
         write_s(base, dst, (status >> a) & mask);
         break;
     }
+    case SCALAR_READ_TRAP_STATUS: {
+        if (dst >= 104u || a >= 9u || b == 0u || b > 9u - a || imm.x != 0u || imm.y != 0u)
+            return INVALID;
+        if (words[base + EXCEPTION_STATUS_KNOWN] == 0u) return UNDEFINED_INPUT;
+        uint mask = 0xffffffffu >> (32u - b);
+        write_s(base, dst, (words[base + EXCEPTION_STATUS] >> a) & mask);
+        break;
+    }
+    case CLEAR_EXCEPTIONS:
+        if (dst != 0u || a != 0u || b != 0u || imm.x != 0u || imm.y != 0u)
+            return INVALID;
+        words[base + EXCEPTION_STATUS] &= ~0x1ffu;
+        words[base + EXCEPTION_STATUS_KNOWN] = 1u;
+        break;
     case SCALAR_PC_IMMEDIATE:
         if ((dst&1u)!=0u || dst>=103u || a!=0u || b!=0u || (imm.x&3u)!=0u)
             return INVALID;
@@ -8944,7 +8982,7 @@ void main() {
     for (uint slot = 0u; slot < ORDERED_COUNTER_SLOTS; ++slot)
         ordered_cursors_valid = ordered_cursors_valid &&
             words[group_base + ORDERED_COUNTER_HEADER + slot] < wave_count;
-    if (params.version != 184u || params.discover_resources > 1u || buffer_count > 128u ||
+    if (params.version != 185u || params.discover_resources > 1u || buffer_count > 128u ||
         (lane_private_lds && (!guest_lds_m0_bound || wave_count != 1u || params.lds_words == 0u)) ||
         (params.buffer_words != 0u &&
          (uint(words.length()) - buffer_base < 7u * buffer_count ||

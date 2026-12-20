@@ -1458,6 +1458,8 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                 op = {Op::ScalarReadFloatMode, dst.code, field.offset, field.width, *mode};
             } else if (Gcn::IsLogicalWaveStatusField(field)) {
                 op = {Op::ScalarReadStatus, dst.code, field.offset, field.width, 0};
+            } else if (Gcn::IsTrapExceptionField(field)) {
+                op = {Op::ScalarReadTrapStatus, dst.code, field.offset, field.width, 0};
             } else if (field.reg == Gcn::HardwareIdRegister && field.Within(13, 15)) {
                 op = {Op::SImm, dst.code, 0, 0, 0};
             } else {
@@ -2236,6 +2238,12 @@ inline CompileResult CompileVirtualProgram(std::span<const Gcn::GcnInst> source,
                   first ? 0u : static_cast<Word>(lane->kind == OperandKind::Immediate)};
             break;
         }
+        case Opcode::V_CLREXCP:
+            if (inst.encoding != Gcn::InstEncoding::VOP1 &&
+                inst.encoding != Gcn::InstEncoding::VOP3)
+                return bad();
+            op = {Op::ClearExceptions};
+            break;
         case Opcode::V_WRITELANE_B32: {
             const auto value = EncodeOperand(a, false), lane = EncodeOperand(b, false);
             const auto legal = [](const auto& operand) {

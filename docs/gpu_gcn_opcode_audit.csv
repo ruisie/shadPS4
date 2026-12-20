@@ -510,7 +510,7 @@ V_FREXP_MANT_F64,VOP1,61,VectorALU,,src/shader_recompiler/frontend/translate/vec
 V_FRACT_F64,VOP1,62,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_FREXP_EXP_I32_F32,VOP1,63,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_FREXP_MANT_F32,VOP1,64,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
-V_CLREXCP,VOP1,65,Undefined,,src/shader_recompiler/frontend/translate/vector_alu.cpp,,
+V_CLREXCP,VOP1,65,Undefined,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,
 V_MOVRELD_B32,VOP1,66,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MOVRELS_B32,VOP1,67,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp
 V_MOVRELSD_B32,VOP1,68,VectorALU,,src/shader_recompiler/frontend/translate/vector_alu.cpp,yes,tests/gcn/test_virtual_gcn.cpp

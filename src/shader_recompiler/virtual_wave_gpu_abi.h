@@ -11,7 +11,7 @@ namespace Shader::Virtual::Gpu {
 
 // Explicit word ABI for the serial GPU differential reference. No dependence
 // on host C++ struct padding or native 64-bit shader arithmetic.
-constexpr Word AbiVersion = 184;
+constexpr Word AbiVersion = 185;
 constexpr Word GuestLdsM0Bound = 1u << 30;
 constexpr Word LanePrivateLds = 1u << 31;
 constexpr Word RawBufferHeader = 7;
@@ -55,9 +55,11 @@ constexpr Word FloatModeOverride = Csp + 1;
 constexpr Word SleepTicks = FloatModeOverride + 1;
 constexpr Word Priority = SleepTicks + 1;
 constexpr Word GwsExportMask = Priority + 1;
-constexpr Word WaveWords = GwsExportMask + 1;
+constexpr Word ExceptionStatus = GwsExportMask + 1;
+constexpr Word ExceptionStatusKnown = ExceptionStatus + 1;
+constexpr Word WaveWords = ExceptionStatusKnown + 1;
 constexpr Word InstructionWords = 6;
-static_assert(WaveWords == 34589);
+static_assert(WaveWords == 34591);
 static_assert(static_cast<Word>(Op::SImm) == 0);
 static_assert(static_cast<Word>(Op::Barrier) == 19);
 static_assert(static_cast<Word>(Op::Halt) == 20);
@@ -127,6 +129,8 @@ static_assert(static_cast<Word>(Op::ScalarWriteFloatMode) == 104);
 static_assert(static_cast<Word>(Op::ScalarReadStatus) == 105);
 static_assert(static_cast<Word>(Op::Sleep) == 106);
 static_assert(static_cast<Word>(Op::SetPriority) == 107);
+static_assert(static_cast<Word>(Op::ScalarReadTrapStatus) == 108);
+static_assert(static_cast<Word>(Op::ClearExceptions) == 109);
 static_assert(static_cast<Word>(Status::BarrierMismatch) == 7);
 static_assert(static_cast<Word>(Status::ResourceUnavailable) == 8);
 
@@ -199,6 +203,7 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
             (source.export_valid & ~source.export_lanes) ||
             source.csp > ScalarRegisters / 4 ||
             source.priority > 3 ||
+            (source.exception_status & ~Gcn::TrapExceptionMask) != 0 ||
             source.pc > std::numeric_limits<Word>::max()) {
             return {};
         }
@@ -221,6 +226,8 @@ inline std::vector<Word> PackInitialGroup(Word invocations, std::span<const Wave
         dest[SleepTicks] = source.sleep_ticks;
         dest[Priority] = source.priority;
         dest[GwsExportMask] = source.gws_export_mask;
+        dest[ExceptionStatus] = source.exception_status;
+        dest[ExceptionStatusKnown] = source.exception_status_known;
         dest[InterpM0] = source.interp_m0;
         dest[InterpContextDefined] = source.interp_context_defined;
         for (Word c = 0; c < InterpComponents; ++c) {

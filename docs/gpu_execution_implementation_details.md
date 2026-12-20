@@ -58,8 +58,9 @@ spin は使わず既存 GWS dispatcher へ戻す。予算切れでは未公開�
   resume 位置は実行後 PC。再開で emit し直さない。`SETKILL 1 → SETKILL 0 → EXP` と
   `SETKILL 1 → buffer store → END` の二列で export、store、状態読出しを分離して観測。
   効果が異なれば `scalar_flow.cpp` の discard を virtual に切替。
-  `CLREXCP` は例外を起こす演算 → status read → clear → status read で観測。
-  対象ビットと読み出し条件の確認後、既存 wave status と checkpoint に反映する。
+  `CLREXCP` は public Sea Islands ISA の `TRAPSTS.EXCP[8:0]` に限定して wave backing を持つ。
+  例外源ごとの記録は未実装なので、FP/メモリ演算後の read は拒否し、clear で既知のゼロへ戻す。
+  `MODE.EXCP_EN` による trap delivery は handler/restart がないため admission で拒否する。
 - **残りの宣言**。GCN 台帳の一行ごとに decoder、operands、modes、state、backend、
   verification の六欄を埋める。エンコード別名は同一意味へ対応付け、空欄は受理しない。
   特権/debug/予約は PS4 shader の実行レベルと観測手段を確認できた行だけ再分類。

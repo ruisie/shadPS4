@@ -80,9 +80,9 @@ VGPR 値が未定義なら状態を失敗として返す。特殊 SGPR や特権
   候補の FS export と外部副作用は実行時点の killed を検査し、既に行った store を
   取り消さない。
   `kill 1 → kill 0 → export` で export が残ることが候補の期待値。
-  CLREXCP は wave-local sticky exception フィールドを 0 にする。試験用フィールドは
-  low bits を invalid、div0、overflow、underflow、inexact の順に割り当て、ゲスト
-  status bit 番号への mapping と分離。未確定の trap injection は候補でも拒否する。
+  CLREXCP は wave-local sticky exception state の `TRAPSTS.EXCP[8:0]` を 0 にする。
+  個別例外源の記録がない間は status を unknown とし、read を拒否する。clear 後は
+  known-zero として扱う。trap injection と `MODE.EXCP_EN` delivery は未実装なので拒否する。
   SENDMSGHALT は既存で扱えるメッセージを一度送った後に停止状態へ移る。resume 対応時も
   その PC のメッセージを再送しない。
 - **S_MEMTIME**。実機クロック周波数がない virtual 経路は、Workgroup の scheduler slot を
