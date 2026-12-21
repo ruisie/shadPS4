@@ -158,10 +158,35 @@ bool Rasterizer::FilterDraw() {
         // particular, Vulkan resolve requires compatible formats and sample
         // counts, while silently treating an arbitrary MRT1 as a destination
         // would discard the guest's FMask state.
-        const bool can_promote =
+        const auto color_range_end = [](const AmdGpu::ColorBuffer& buffer) {
+            const u64 size = u64{buffer.GetColorSliceSize()} * buffer.NumSlices();
+            const u64 begin = buffer.Address();
+            if (!begin || !size || begin > std::numeric_limits<u64>::max() - size)
+                return std::optional<u64>{};
+            return std::optional<u64>{begin + size};
+        };
+        const auto color_end = color_range_end(color);
+        const auto destination_end = color_range_end(destination);
+        const auto overlaps = [](u64 a, u64 a_end, u64 b, u64 b_end) {
+            return a < b_end && b < a_end;
+        };
+        const bool disjoint_color_ranges = color_end && destination_end &&
+            !overlaps(color.Address(), *color_end, destination.Address(), *destination_end);
+        const bool disjoint_fmask_range = color.FmaskAddress() && color.FmaskSizeBytes() &&
+            color.FmaskAddress() <= std::numeric_limits<u64>::max() - color.FmaskSizeBytes() &&
+            color_end && destination_end &&
+            !overlaps(color.FmaskAddress(), color.FmaskAddress() + color.FmaskSizeBytes(),
+                      color.Address(), *color_end) &&
+            !overlaps(color.FmaskAddress(), color.FmaskAddress() + color.FmaskSizeBytes(),
+                      destination.Address(), *destination_end);
+        const bool can_promote = disjoint_color_ranges && disjoint_fmask_range &&
             color && destination && color.Address() != destination.Address() &&
             color.FmaskAddress() && color.FmaskSizeBytes() && color.NumSamples() > 1 &&
             color.attrib.num_samples_log2 == color.attrib.num_fragments_log2 &&
+            !color.CmaskAddress() && !color.info.compression && !color.info.fast_clear &&
+            !color.info.dcc_enable && !destination.CmaskAddress() &&
+            !destination.info.compression && !destination.info.fast_clear &&
+            !destination.info.dcc_enable && !destination.FmaskAddress() &&
             destination.NumSamples() == 1 && color.GetDataFmt() == destination.GetDataFmt() &&
             color.GetNumberFmt() == destination.GetNumberFmt() &&
             color.BaseSlice() == destination.BaseSlice() &&
