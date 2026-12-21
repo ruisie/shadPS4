@@ -28,6 +28,11 @@ static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
+static VAddr SaturatingAddressEnd(VAddr address, u64 size) {
+    const VAddr max = std::numeric_limits<VAddr>::max();
+    return size > max - address ? max : address + size;
+}
+
 static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
     static constexpr std::array<u8, Core::GUEST_PAGE_SIZE> zeros{};
     auto* state = XXH3_createState();
@@ -821,10 +826,11 @@ bool TextureCache::CanReadFmaskBytes(VAddr address, u64 size) const {
     }
     const VAddr end = address + size;
     for (const auto& [base, storage] : fmask_storage) {
-        const VAddr storage_end = base + std::max<u64>(1, storage.size);
+        const VAddr storage_end = SaturatingAddressEnd(base, std::max<u64>(1, storage.size));
         const VAddr overlap_begin = std::max(address, base);
         const VAddr overlap_end = std::min(end, storage_end);
-        if (overlap_begin < overlap_end && overlap_end > base + storage.raw_prefix)
+        if (overlap_begin < overlap_end &&
+            overlap_end > SaturatingAddressEnd(base, storage.raw_prefix))
             return false;
     }
     return true;
@@ -835,19 +841,19 @@ void TextureCache::InvalidateFmaskBytes(VAddr address, u64 size) {
         return;
     auto& invalid = fmask_storage[address];
     invalid.size = std::max(invalid.size, size);
-    const VAddr end = address + std::max<u64>(1, invalid.size);
+    const VAddr end = SaturatingAddressEnd(address, std::max<u64>(1, invalid.size));
     for (auto& [base, storage] : fmask_storage) {
-        if (address < base + std::max<u64>(1, storage.size) && base < end)
+        if (address < SaturatingAddressEnd(base, std::max<u64>(1, storage.size)) && base < end)
             storage.raw_prefix = 0;
     }
 }
 
 void TextureCache::RecordFmaskFill(VAddr address, u32 size) {
-    if (!address || !size)
+    if (!address || !size || size > std::numeric_limits<VAddr>::max() - address)
         return;
     const VAddr end = address + size;
     for (auto& [base, storage] : fmask_storage) {
-        if (end > base && address <= base + storage.raw_prefix) {
+        if (end > base && address <= SaturatingAddressEnd(base, storage.raw_prefix)) {
             storage.raw_prefix =
                 std::max(storage.raw_prefix, std::min(end - base, storage.size));
         }
