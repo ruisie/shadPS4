@@ -779,17 +779,22 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
 void TextureCache::RegisterMeta(VAddr address, MetaDataInfo info) {
     const auto it = surface_metas.find(address);
     if (it == surface_metas.end()) {
+        if (info.type != MetaType::FMask)
+            fmask_storage.erase(address);
         surface_metas.emplace(address, info);
         return;
     }
 
     auto& registered = it->second;
     if (registered.type != info.type || registered.owner_uid != info.owner_uid) {
+        fmask_storage.erase(address);
         registered = info;
         return;
     }
 
     // Preserve the current clear state when the same render target is rebound.
+    if (info.type == MetaType::FMask && registered.num_samples != info.num_samples)
+        fmask_storage.erase(address);
     registered.owner_id = info.owner_id;
     registered.num_samples = info.num_samples;
 }
